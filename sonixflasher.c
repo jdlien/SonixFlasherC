@@ -21,6 +21,7 @@
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
+#include <sys/time.h> // gettimeofday (MinGW-w64 has it too)
 
 #include "sha256.h"
 
@@ -99,7 +100,7 @@
 #define RETRY_DELAY_MS 100
 
 #define PROJECT_NAME "sonixflasher"
-#define PROJECT_VER "2.0.8-ak820pro.8"
+#define PROJECT_VER "2.0.8-ak820pro.9"
 
 uint16_t           BLANK_CHECKSUM   = 0x0000;
 uint16_t           CS0              = CS0_0;
@@ -836,6 +837,14 @@ bool protocol_code_option_set(hid_device *dev, uint16_t code_option, uint16_t cs
     write_buffer_16(buf + 1, CMD_BASE);
     write_buffer_16(buf + 4, code_option);
     write_buffer_16(buf + 6, cs_value);
+    // At the send itself, after the log's writes: the power's window, then
+    // the board may change from here (codex, F2's eighth verify, 1).
+    if (past_deadline()) {
+        snprintf(ev_detail, sizeof(ev_detail), "the power reading's window passed before the code security's reset: nothing changed");
+        return false;
+    }
+    ev_erase_started = true;
+    ev_note("code-security", NULL);
     if (!hid_set_feature(dev, buf, REPORT_SIZE)) return false;
     if (!hid_get_feature(dev, buf, REPORT_SIZE, CMD_SET_ENCRYPTION_ALGO)) return false;
     clear_buffer(buf, REPORT_SIZE);
@@ -853,6 +862,13 @@ bool erase_flash(hid_device *dev, uint16_t page_start, uint16_t page_end, uint16
     write_buffer_16(buf + 1, CMD_BASE);
     write_buffer_16(buf + 4, page_start);
     write_buffer_16(buf + 8, page_end);
+    // At the send itself, after the log's writes (as above).
+    if (past_deadline()) {
+        snprintf(ev_detail, sizeof(ev_detail), "the power reading's window passed before the erase");
+        return false;
+    }
+    ev_erase_started = true;
+    ev_note("erase", NULL);
     if (!hid_set_feature(dev, buf, REPORT_SIZE)) return false;
     if (!hid_get_feature(dev, buf, REPORT_SIZE, CMD_ENABLE_ERASE)) return false;
     if (read_response_16(buf, 8, blank_checksum, &resp)) {
@@ -1003,6 +1019,13 @@ bool flash_buffer(hid_device *dev, const unsigned char *image, long fw_size) {
         memcpy(&last_chunk, buf + REPORT_SIZE - sizeof(uint32_t), sizeof(uint32_t));
         // --test-flip-byte: only what's sent differs.
         if (ev_test_flip >= off && ev_test_flip < off + REPORT_SIZE) buf[ev_test_flip - off] ^= 0x01;
+        // Progress with the wall clock's time, for the record (the F2 gate
+        // shows a teardown landed with chunks still to send).
+        if (evidence_dir && off % (REPORT_SIZE * 256) == 0) {
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            printf("programming %ld of %ld bytes at %ld.%03ld\n", off, fw_size, (long)tv.tv_sec, (long)(tv.tv_usec / 1000));
+        }
         if (!hid_set_feature(dev, buf, REPORT_SIZE)) return false;
     }
     ev_programmed = true;
@@ -1623,19 +1646,11 @@ int main(int argc, char *argv[]) {
         }
         if (cs_level != 0) {
             printf("Resetting Code Security from CS%d to CS%d...\n", cs_level, 0);
-            ev_erase_started = true;
-            ev_note("code-security", NULL);
             ok = protocol_code_option_set(handle, code_option, CS0);
         }
         if (!ok) error(handle);
         sleep(1);
         if (chip != SN240B && chip != SN260) {
-            if (past_deadline()) {
-                snprintf(ev_detail, sizeof(ev_detail), "the power reading's window passed before the erase");
-                error(handle);
-            }
-            ev_erase_started = true;
-            ev_note("erase", NULL);
             ok = erase_flash(handle, 0, USER_ROM_PAGES, BLANK_CHECKSUM);
         }
         if (!ok) error(handle);

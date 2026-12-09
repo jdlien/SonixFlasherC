@@ -109,9 +109,21 @@ options; without them the tool behaves as upstream's.
   result) after it closes the device, each by write-then-rename. With
   `--evidence`, SIGHUP, SIGINT and SIGTERM are ignored: once started, a flash
   runs to its end.
+- `--registry-id ID` (macOS, required with `--sha256` and `--reboot-only`):
+  the registry entry of the device the agent authorized, checked just before
+  and just after the open.
+- `--not-after NS` (macOS, required with `--sha256`): on `CLOCK_MONOTONIC`,
+  which counts sleep, the last moment a command that changes the board may be
+  sent; checked at each such send.
+- The result names why a failed step failed (`cause`: `board`, `unrelated`,
+  `transport`), and the evidence its launcher and parent, for the record.
+- Tests only: `--test-writer SECONDS` (evidence, nothing opened) and
+  `--test-flip-byte OFFSET` (one byte flipped in transit, so the board's
+  checksum fails).
 - Exit status: 0 done, 1 failed after the device was opened, 2 refused before.
 
 ```
-sonixflasher --vidpid 0c45/7140 --location 0x03133200 \
-  --file fw.bin --length 262144 --sha256 <64 hex digits> --evidence DIR
+sonixflasher --vidpid 0c45/7140 --location 0x03133200 --registry-id <ID> \
+  --file fw.bin --length 262144 --sha256 <64 hex digits> \
+  --not-after <CLOCK_MONOTONIC ns> --evidence DIR
 ```
