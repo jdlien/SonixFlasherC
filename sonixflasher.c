@@ -99,7 +99,7 @@
 #define RETRY_DELAY_MS 100
 
 #define PROJECT_NAME "sonixflasher"
-#define PROJECT_VER "2.0.8-ak820pro.3"
+#define PROJECT_VER "2.0.8-ak820pro.4"
 
 uint16_t           BLANK_CHECKSUM   = 0x0000;
 uint16_t           CS0              = CS0_0;
@@ -124,6 +124,11 @@ const unsigned int known_isp_pids[] = {SN229_PID, SN239_PID, SN249_PID, SN248B_P
 static const char *evidence_dir     = NULL;
 static const char *ev_mode          = "flash";
 static const char *ev_stage         = "start"; // the last stage reached
+// Why the stage failed: "board" (the bootloader answered, and said no: a NAK,
+// another command's reply, a wrong checksum), "transport" (a transfer that
+// didn't complete: what the board did is unknown), or "none". Reset at each
+// stage, so a cause is always this stage's.
+static const char *ev_cause = "none";
 static bool        ev_erase_started = false;   // the board may have been changed
 static bool        ev_programmed    = false;   // every chunk sent
 static const char *ev_checksum      = "none";  // "ok", "failed" or "none"
@@ -230,10 +235,10 @@ static bool write_result(int code) {
     json_escape(detail, sizeof(detail), ev_detail);
     snprintf(buf, sizeof(buf),
              "{\n  \"pid\": %d,\n  \"start_sec\": %ld,\n  \"start_usec\": %ld,\n  \"mode\": \"%s\",\n"
-             "  \"exit\": %d,\n  \"stage\": \"%s\",\n  \"erase_started\": %s,\n  \"programmed\": %s,\n"
+             "  \"exit\": %d,\n  \"stage\": \"%s\",\n  \"cause\": \"%s\",\n  \"erase_started\": %s,\n  \"programmed\": %s,\n"
              "  \"checksum\": \"%s\",\n  \"rebooted\": %s,\n  \"sha256\": \"%s\",\n  \"detail\": \"%s\",\n"
              "  \"ended_sec\": %ld\n}\n",
-             (int)getpid(), ev_start_sec, ev_start_usec, ev_mode, code, ev_stage, ev_erase_started ? "true" : "false",
+             (int)getpid(), ev_start_sec, ev_start_usec, ev_mode, code, ev_stage, ev_cause, ev_erase_started ? "true" : "false",
              ev_programmed ? "true" : "false", ev_checksum, ev_rebooted ? "true" : "false", ev_sha, detail, (long)time(NULL));
     if (!write_evidence("writer-result.json", buf, false)) {
         fprintf(stderr, "ERROR: Could not write %s/writer-result.json.\n", evidence_dir);
@@ -244,6 +249,7 @@ static bool write_result(int code) {
 
 static void ev_note(const char *stage, const char *detail) {
     ev_stage = stage;
+    ev_cause = "none";
     if (detail) snprintf(ev_detail, sizeof(ev_detail), "%s", detail);
 }
 
@@ -447,6 +453,7 @@ bool is_known_isp_pid(unsigned int pid) {
 bool hid_set_feature(hid_device *dev, unsigned char *data, size_t length) {
     if (length > REPORT_SIZE) {
         fprintf(stderr, "ERROR: Report can't be more than %d bytes!! (Attempted: %zu bytes)\n", REPORT_SIZE, length);
+        ev_cause = "transport";
         return false;
     }
 
@@ -469,6 +476,7 @@ bool hid_set_feature(hid_device *dev, unsigned char *data, size_t length) {
     // Send the feature report using the send buffer
     if (hid_send_feature_report(dev, send_buf, length + 1) < 0) {
         fprintf(stderr, "ERROR: Error while writing command 0x%02x! Reason: %ls\n", data[0], hid_error(dev));
+        ev_cause = "transport";
         return false;
     }
 
@@ -647,6 +655,7 @@ bool hid_get_feature(hid_device *dev, unsigned char *data, size_t data_size, uin
             if (cmdreply == CMD_VERIFY(command)) {
                 if (status != CMD_ACK) {
                     fprintf(stderr, "ERROR: Invalid response status: 0x%08x, expected 0x%08x for command 0x%02x.\n", status, CMD_ACK, command & 0xFF);
+                    ev_cause = "board";
                     return false;
                 }
 
@@ -657,6 +666,7 @@ bool hid_get_feature(hid_device *dev, unsigned char *data, size_t data_size, uin
                 if ((cmdreply == CMD_VERIFY(CMD_ENABLE_PROGRAM)) && (status == CMD_ACK)) {
                     printf("Device progam pending. Please power cycle the device.\n");
                 }
+                ev_cause = "board";
                 return false;
             }
         } else if (res < 0) {
@@ -667,12 +677,14 @@ bool hid_get_feature(hid_device *dev, unsigned char *data, size_t data_size, uin
         } else {
             // Incorrect response length
             fprintf(stderr, "ERROR: Invalid response length for command 0x%02x: got %d, expected %zu.\n", command & 0xFF, res, data_size + 1);
+            ev_cause = "transport";
             return false;
         }
     }
 
     // After retries failed
     fprintf(stderr, "ERROR: Failed to get feature report for command 0x%02x after %d retries.\n", command & 0xFF, attempt_no);
+    ev_cause = "transport";
     return false;
 }
 
@@ -810,6 +822,7 @@ bool erase_flash(hid_device *dev, uint16_t page_start, uint16_t page_end, uint16
         return true;
     } else {
         fprintf(stderr, "ERROR: Failed to verify flash erase: response is 0x%04x, expected 0x%04x.\n", resp, blank_checksum);
+        ev_cause = "board";
         return false;
     }
     clear_buffer(buf, REPORT_SIZE);
@@ -911,11 +924,13 @@ bool flash(hid_device *dev, long offset, const char *file_name, long fw_size, bo
                 return true;
             }
             fprintf(stderr, "ERROR:Flash Verification Checksum: FAILED! response is 0x%04x, expected 0x%04x.\n", resp_16, checksum);
+            ev_cause = "board";
             return false;
         }
         return false;
     } else {
         fprintf(stderr, "ERROR: Failed to verify flash completion: response is 0x%08x, expected 0x%08x.\n", resp, last_chunk);
+        ev_cause = "board";
         return false;
     }
     return false;
@@ -960,6 +975,7 @@ bool flash_buffer(hid_device *dev, const unsigned char *image, long fw_size) {
     if (!hid_get_feature(dev, buf, REPORT_SIZE, CMD_ENABLE_PROGRAM)) return false;
     if (!read_response_32(buf, LAST_CHUNK_OFFSET, last_chunk, &resp)) {
         fprintf(stderr, "ERROR: Failed to verify flash completion: response is 0x%08x, expected 0x%08x.\n", resp, last_chunk);
+        ev_cause = "board";
         return false;
     }
     printf("Flash completion verified. \n");
@@ -971,6 +987,7 @@ bool flash_buffer(hid_device *dev, const unsigned char *image, long fw_size) {
     }
     fprintf(stderr, "ERROR:Flash Verification Checksum: FAILED! response is 0x%04x, expected 0x%04x.\n", resp_16, checksum);
     ev_checksum = "failed";
+    ev_cause    = "board";
     return false;
 }
 
