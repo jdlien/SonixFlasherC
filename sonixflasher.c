@@ -99,7 +99,7 @@
 #define RETRY_DELAY_MS 100
 
 #define PROJECT_NAME "sonixflasher"
-#define PROJECT_VER "2.0.8-ak820pro.4"
+#define PROJECT_VER "2.0.8-ak820pro.5"
 
 uint16_t           BLANK_CHECKSUM   = 0x0000;
 uint16_t           CS0              = CS0_0;
@@ -124,8 +124,9 @@ const unsigned int known_isp_pids[] = {SN229_PID, SN239_PID, SN249_PID, SN248B_P
 static const char *evidence_dir     = NULL;
 static const char *ev_mode          = "flash";
 static const char *ev_stage         = "start"; // the last stage reached
-// Why the stage failed: "board" (the bootloader answered, and said no: a NAK,
-// another command's reply, a wrong checksum), "transport" (a transfer that
+// Why the stage failed: "board" (the bootloader answered this command, and
+// said no: a NAK, a wrong checksum), "unrelated" (a reply to another
+// command: this one's outcome is unknown), "transport" (a transfer that
 // didn't complete: what the board did is unknown), or "none". Reset at each
 // stage, so a cause is always this stage's.
 static const char *ev_cause = "none";
@@ -349,7 +350,12 @@ static void print_usage(char *m_name) {
 
 // Display program version
 static void display_version(char *m_name) {
-    fprintf(stderr, "%s " PROJECT_VER "\n", m_name);
+    // The backend too: only the libusb build can open by --location.
+#ifdef USE_LIBUSB
+    fprintf(stderr, "%s " PROJECT_VER " (libusb)\n", m_name);
+#else
+    fprintf(stderr, "%s " PROJECT_VER " (hidapi)\n", m_name);
+#endif
 }
 
 void cleanup(hid_device *handle) {
@@ -666,7 +672,8 @@ bool hid_get_feature(hid_device *dev, unsigned char *data, size_t data_size, uin
                 if ((cmdreply == CMD_VERIFY(CMD_ENABLE_PROGRAM)) && (status == CMD_ACK)) {
                     printf("Device progam pending. Please power cycle the device.\n");
                 }
-                ev_cause = "board";
+                // Another command's reply says nothing of this one's outcome.
+                ev_cause = "unrelated";
                 return false;
             }
         } else if (res < 0) {
