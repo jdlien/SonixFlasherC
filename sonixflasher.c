@@ -196,11 +196,10 @@ static bool write_evidence(const char *name, const char *content) {
         return false;
     }
     int dfd = open(evidence_dir, O_RDONLY);
-    if (dfd >= 0) {
-        fsync(dfd);
-        close(dfd);
-    }
-    return true;
+    if (dfd < 0) return false;
+    bool synced = fsync(dfd) == 0;
+    close(dfd);
+    return synced;
 #endif
 }
 
@@ -218,8 +217,8 @@ static bool write_writer(void) {
 }
 
 // writer-result.json: how it ended. Written last, after the device is closed.
-static void write_result(int code) {
-    if (!evidence_dir) return;
+static bool write_result(int code) {
+    if (!evidence_dir) return true;
     char detail[600], buf[2048];
     json_escape(detail, sizeof(detail), ev_detail);
     snprintf(buf, sizeof(buf),
@@ -231,7 +230,9 @@ static void write_result(int code) {
              ev_programmed ? "true" : "false", ev_checksum, ev_rebooted ? "true" : "false", ev_sha, detail, (long)time(NULL));
     if (!write_evidence("writer-result.json", buf)) {
         fprintf(stderr, "ERROR: Could not write %s/writer-result.json.\n", evidence_dir);
+        return false;
     }
+    return true;
 }
 
 static void ev_note(const char *stage, const char *detail) {
@@ -339,9 +340,11 @@ void cleanup(hid_device *handle) {
 
 // The end of a run: the device closed, then the result written, then the
 // exit, so a result file means this process is done with the device.
+#define EXIT_UNRECORDED 4 // its result couldn't be written: the agent holds
+
 void finish(hid_device *handle, int code) {
     cleanup(handle);
-    write_result(code);
+    if (!write_result(code)) exit(code == 0 ? EXIT_UNRECORDED : code);
     exit(code);
 }
 
@@ -1292,15 +1295,20 @@ int main(int argc, char *argv[]) {
 #endif
         own_start_time(&ev_start_sec, &ev_start_usec);
     }
+    // Each option checked on its own, so none is silently dropped.
     if (evidence_dir && !checked && !reboot_only) refuse("--evidence needs --sha256 or --reboot-only");
-    if (checked || reboot_only) {
-        if (checked && reboot_only) refuse("--sha256 and --reboot-only can't be combined");
-        if (vid == 0 || pid == 0) refuse("--vidpid is required");
-        if (!location) refuse("--location is required with --sha256 and --reboot-only");
+    if (expect_len && !checked) refuse("--length needs --sha256");
+    if (evidence_dir && ev_start_sec == 0) refuse("this process's start time can't be read: no evidence without it");
+    if (location) {
         if (!parse_location(location, &loc_bus, loc_ports, &loc_nport)) refuse("invalid --location");
 #ifndef USE_LIBUSB
         refuse("--location needs the libusb build (USE_LIBUSB=1)");
 #endif
+    }
+    if (checked || reboot_only) {
+        if (checked && reboot_only) refuse("--sha256 and --reboot-only can't be combined");
+        if (vid == 0 || pid == 0) refuse("--vidpid is required");
+        if (!location) refuse("--location is required with --sha256 and --reboot-only");
     }
     if (reboot_only && (file_name || ev_file[0] || offset_given || flash_jumploader || reboot_requested)) {
         refuse("--reboot-only takes no file, offset, jumploader or OEM reboot");
@@ -1356,13 +1364,25 @@ int main(int argc, char *argv[]) {
     printf("\n");
     printf("\n");
     printf("Opening device...\n");
-    int elsewhere = 0;
+    int  elsewhere = 0;
+    bool strict    = checked || reboot_only;
 #ifdef USE_LIBUSB
-#define OPEN_DEVICE() (location ? hid_open_location(vid, pid, loc_bus, loc_ports, loc_nport, &elsewhere) : hid_open(vid, pid, NULL))
+#define OPEN_DEVICE() (location ? hid_open_location(vid, pid, loc_bus, loc_ports, loc_nport, &elsewhere, strict) : hid_open(vid, pid, NULL))
 #else
 #define OPEN_DEVICE() hid_open(vid, pid, NULL)
 #endif
     handle = OPEN_DEVICE();
+    // The checked and reboot-only modes open once: the agent saw this device
+    // at this location just before it started this, and a device that comes
+    // or goes meanwhile isn't the one it authorized. Another with the same
+    // VID and PID anywhere refuses too. Nothing was opened either way.
+    if (strict && handle == NULL) {
+        cleanup(NULL);
+        ev_note("open", elsewhere ? "another device in update mode is on USB: which one is meant can't be known" : "no device in update mode at the location");
+        fprintf(stderr, "ERROR: %s\n", ev_detail);
+        write_result(EXIT_REFUSED);
+        exit(EXIT_REFUSED);
+    }
 
     uint8_t attempt_no = 1;
     while (handle == NULL && attempt_no <= MAX_ATTEMPTS) // Try {MAX ATTEMPTS} to connect to device.

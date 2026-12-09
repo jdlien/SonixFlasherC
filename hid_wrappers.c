@@ -64,7 +64,8 @@ int hid_send_feature_report(hid_device *dev, const unsigned char *data, size_t l
         1000                     // Timeout in ms
     );
 
-    if (res >= 0) {
+    // A short transfer isn't the whole report.
+    if (res >= 0 && (size_t)res == payload_len) {
         return (report_id == 0x00) ? (res + 1) : res;
     }
     return -1;
@@ -96,7 +97,7 @@ int hid_get_feature_report(hid_device *dev, unsigned char *data, size_t length) 
 // nothing else: the device list is read (libusb reads it from the system's
 // registry), and only the matching device is opened. *elsewhere counts the
 // devices with this VID and PID at other locations.
-hid_device* hid_open_location(uint16_t vendor_id, uint16_t product_id, uint8_t bus, const uint8_t *ports, int nports, int *elsewhere) {
+hid_device* hid_open_location(uint16_t vendor_id, uint16_t product_id, uint8_t bus, const uint8_t *ports, int nports, int *elsewhere, bool alone) {
     *elsewhere = 0;
     if (!g_usb_ctx) {
         if (hid_init() != 0) return NULL;
@@ -118,7 +119,9 @@ hid_device* hid_open_location(uint16_t vendor_id, uint16_t product_id, uint8_t b
         }
     }
     libusb_device_handle *handle = NULL;
-    if (found && libusb_open(found, &handle) == 0) {
+    // With `alone`, another device with this VID and PID anywhere means
+    // nothing is opened: which one is meant can't be known.
+    if (found && !(alone && *elsewhere > 0) && libusb_open(found, &handle) == 0) {
         if (libusb_claim_interface(handle, 0) < 0) {
             libusb_close(handle);
             handle = NULL;
