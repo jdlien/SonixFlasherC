@@ -99,7 +99,7 @@
 #define RETRY_DELAY_MS 100
 
 #define PROJECT_NAME "sonixflasher"
-#define PROJECT_VER "2.0.8-ak820pro.5"
+#define PROJECT_VER "2.0.8-ak820pro.6"
 
 uint16_t           BLANK_CHECKSUM   = 0x0000;
 uint16_t           CS0              = CS0_0;
@@ -141,6 +141,7 @@ static const char *ev_location      = "";
 static const char *ev_file          = "";
 static long        ev_start_sec = 0, ev_start_usec = 0;
 static unsigned long long ev_registry_id = 0; // --registry-id, named in writer.json
+static long               ev_test_flip   = -1; // --test-flip-byte, named in writer.json
 
 static void own_start_time(long *sec, long *usec) {
     *sec  = 0;
@@ -224,8 +225,8 @@ static bool write_writer(void) {
     snprintf(buf, sizeof(buf),
              "{\n  \"tool\": \"" PROJECT_NAME " " PROJECT_VER "\",\n  \"mode\": \"%s\",\n  \"pid\": %d,\n"
              "  \"start_sec\": %ld,\n  \"start_usec\": %ld,\n  \"sha256\": \"%s\",\n  \"length\": %ld,\n"
-             "  \"location\": \"%s\",\n  \"registry_id\": %llu,\n  \"file\": \"%s\"\n}\n",
-             ev_mode, (int)getpid(), ev_start_sec, ev_start_usec, ev_sha, ev_length, loc, ev_registry_id, file);
+             "  \"location\": \"%s\",\n  \"registry_id\": %llu,\n  \"test_flip\": %ld,\n  \"file\": \"%s\"\n}\n",
+             ev_mode, (int)getpid(), ev_start_sec, ev_start_usec, ev_sha, ev_length, loc, ev_registry_id, ev_test_flip, file);
     return write_evidence("writer.json", buf, true);
 }
 
@@ -333,6 +334,9 @@ static void print_usage(char *m_name) {
             "  --registry-id -I  macOS: the registry entry ID of the device at --location,\n"
             "                   checked just before and after the open (required\n"
             "                   with --sha256 and --reboot-only)\n"
+            "  --test-flip-byte -X OFFSET  With --sha256 and --evidence: flip one byte\n"
+            "                   of the checked image before programming (a test of a\n"
+            "                   retry: the board's checksum fails); named in writer.json\n"
             "  --test-writer -T SECONDS  With --evidence only: write the evidence and\n"
             "                   wait, opening nothing (the agent's teardown test)\n"
             "  Exit: 0 done, 1 failed after the device was opened, 2 refused before it.\n"
@@ -1219,10 +1223,11 @@ int main(int argc, char *argv[]) {
                                  {"evidence", required_argument, NULL, 'e'},
                                  {"registry-id", required_argument, NULL, 'I'},
                                  {"test-writer", required_argument, NULL, 'T'},
+                                 {"test-flip-byte", required_argument, NULL, 'X'},
                                  {NULL, 0, 0, 0}};
     // clang-format on
 
-    while ((opt = getopt_long(argc, argv, "hlVv:o:r:f:jdkL:s:n:Re:I:T:", longoptions, &opt_index)) != -1) {
+    while ((opt = getopt_long(argc, argv, "hlVv:o:r:f:jdkL:s:n:Re:I:T:X:", longoptions, &opt_index)) != -1) {
         switch (opt) {
             case 'h': // Show help
                 print_usage(PROJECT_NAME);
@@ -1307,6 +1312,14 @@ int main(int argc, char *argv[]) {
                 }
                 ev_mode = "test";
                 break;
+            case 'X':
+                errno        = 0;
+                ev_test_flip = strtol(optarg, &endptr, 0);
+                if (errno == ERANGE || *endptr != '\0' || ev_test_flip < 0) {
+                    fprintf(stderr, "ERROR: invalid --test-flip-byte offset -'%s'.\n", optarg);
+                    exit(EXIT_REFUSED);
+                }
+                break;
             case 'I':
                 errno     = 0;
                 expect_id = strtoull(optarg, &endptr, 0);
@@ -1361,7 +1374,7 @@ int main(int argc, char *argv[]) {
     // initialized or sent. Never a flash: the agent judges only mode "flash".
     if (test_secs) {
         if (!evidence_dir) refuse("--test-writer needs --evidence");
-        if (vid || pid || location || expect_sha || expect_len || reboot_only || file_name || expect_id || offset_given) {
+        if (vid || pid || location || expect_sha || expect_len || reboot_only || file_name || expect_id || offset_given || ev_test_flip >= 0) {
             refuse("--test-writer takes only --evidence");
         }
         if (ev_start_sec == 0) refuse("this process's start time can't be read: no evidence without it");
@@ -1376,6 +1389,7 @@ int main(int argc, char *argv[]) {
     // Each option checked on its own, so none is silently dropped.
     if (evidence_dir && !checked && !reboot_only) refuse("--evidence needs --sha256 or --reboot-only");
     if (expect_len && !checked) refuse("--length needs --sha256");
+    if (ev_test_flip >= 0 && !checked) refuse("--test-flip-byte needs --sha256");
     if (evidence_dir && ev_start_sec == 0) refuse("this process's start time can't be read: no evidence without it");
     if (location) {
         if (!parse_location(location, &loc_bus, loc_ports, &loc_nport)) refuse("invalid --location");
@@ -1428,6 +1442,14 @@ int main(int argc, char *argv[]) {
         }
         if (!same) refuse("the file's SHA-256 isn't --sha256: nothing opened, nothing erased");
         printf("Image checked: %ld bytes, SHA-256 %s.\n", expect_len, ev_sha);
+        // A test of the agent's retry (the F2 gate): one byte of the checked
+        // image flipped before it's programmed, so the board's own checksum
+        // fails. Named in writer.json; never without --evidence.
+        if (ev_test_flip >= 0) {
+            if (!evidence_dir || ev_test_flip >= expect_len) refuse("--test-flip-byte needs --evidence and an offset inside the image");
+            image[ev_test_flip] ^= 0x01;
+            printf("TEST: byte 0x%lx flipped before programming; the board's checksum will fail.\n", ev_test_flip);
+        }
     } else if (!reboot_only && file_name == NULL) {
         fprintf(stderr, "ERROR: filename cannot be null.\n");
         exit(1);
