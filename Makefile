@@ -39,7 +39,10 @@ endif
 ifeq "$(OS)" "windows"
 
 CFLAGS+=`pkg-config hidapi --cflags`
-LIBS+= -lhidapi -lsetupapi -Wl,--enable-auto-import
+# ak820pro: the device tree (win_devtree.c, cfgmgr32), and one static
+# executable, so nothing beside it is needed or loaded from its folder.
+OBJS=win_devtree.o
+LIBS+= -static -lhidapi -lsetupapi -lcfgmgr32 -Wl,--enable-auto-import
 EXE=.exe
 
 endif

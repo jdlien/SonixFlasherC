@@ -96,7 +96,8 @@ options; without them the tool behaves as upstream's.
 
 - `--location LOC` opens only the device with the given VID and PID at that USB
   location: a macOS `locationID` (`0x03133200`) or `BUS-PORT.PORT` (`3-1.3.3.2`).
-  Other devices with the same VID and PID aren't opened. Needs the libusb build.
+  Other devices with the same VID and PID aren't opened. Needs the libusb build
+  on the Mac; on Windows see below.
 - `--sha256 HEX --length N` reads the file once into memory and checks its
   length (0x100 to 256 KiB, a multiple of 64, never padded) and SHA-256 before
   the device is opened. Every byte flashed comes from that buffer, so a file
@@ -128,3 +129,32 @@ sonixflasher --vidpid 0c45/7140 --location 0x03133200 --registry-id <ID> \
   --file fw.bin --length 262144 --sha256 <64 hex digits> \
   --not-after <CLOCK_MONOTONIC ns> --evidence DIR
 ```
+
+### On Windows (from ak820pro.11)
+
+The bootloader is plain HID there, so this is the hidapi build. Build it in
+MSYS2's MinGW 64-bit shell with `mingw-w64-x86_64-hidapi` installed:
+`OS=Windows_NT make` gives one static `sonixflasher.exe`. The options mean:
+
+- `--location` is the USB device's first location path, as the device tree
+  gives it (`PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(3)#USB(2)`), and only the
+  checked and reboot-only modes take it. The device is found through the
+  Configuration Manager (`win_devtree.c`), which opens nothing. It must be the
+  only USB device with its VID and PID, at that location, with exactly one
+  HID interface. Only that interface's path is opened (`hid_open_path`).
+  hidapi's `hid_open(vid, pid)` enumerates, and so opens, every HID device
+  on the machine, and these modes never use it.
+- `--registry-id` is that USB device's last arrival time
+  (`DEVPKEY_Device_LastArrivalDate`, a FILETIME), which changes each time the
+  device appears. It's checked with the location and the interface just
+  before the open and just after it, and is required with `--sha256` and
+  `--reboot-only`.
+- `--not-after` is on `GetTickCount64`'s clock in nanoseconds, which counts
+  sleep, and is required with `--sha256`.
+- The start time in the evidence is the process creation time
+  (`GetProcessTimes`), in Unix seconds and microseconds. `launcher` and
+  `parent` come from a process snapshot. With `--evidence`, the console's
+  events are ignored and the log is unbuffered.
+- `writer.json` and `writer-result.json` are created only where nothing
+  exists, flushed (`FlushFileBuffers`), then moved into place with the move
+  written through.

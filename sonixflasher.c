@@ -14,6 +14,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <tlhelp32.h>
+#include "win_devtree.h"
 #else
 #include <limits.h>
 #include <unistd.h>
@@ -100,7 +102,7 @@
 #define RETRY_DELAY_MS 100
 
 #define PROJECT_NAME "sonixflasher"
-#define PROJECT_VER "2.0.8-ak820pro.10"
+#define PROJECT_VER "2.0.8-ak820pro.11"
 
 uint16_t           BLANK_CHECKSUM   = 0x0000;
 uint16_t           CS0              = CS0_0;
@@ -145,11 +147,24 @@ static unsigned long long ev_registry_id = 0; // --registry-id, named in writer.
 static long               ev_test_flip   = -1; // --test-flip-byte, named in writer.json
 static int                ev_launcher    = 0;  // the parent at the start (writer.json)
 
-// The parent's PID, for the evidence (informational): 0 where there is none
-// to ask for (Windows).
+// The parent's PID, for the evidence (informational): on Windows the PID the
+// process was started by, from a process snapshot (0 if it can't be read).
 static int parent_pid(void) {
 #ifdef _WIN32
-    return 0;
+    int    parent = 0;
+    DWORD  me     = GetCurrentProcessId();
+    HANDLE snap   = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32 pe;
+    pe.dwSize = sizeof(pe);
+    for (BOOL ok = Process32First(snap, &pe); ok; ok = Process32Next(snap, &pe)) {
+        if (pe.th32ProcessID == me) {
+            parent = (int)pe.th32ParentProcessID;
+            break;
+        }
+    }
+    CloseHandle(snap);
+    return parent;
 #else
     return (int)getppid();
 #endif
@@ -158,11 +173,15 @@ static int parent_pid(void) {
 // --not-after: the last moment, on the clock that keeps counting while the
 // Mac sleeps (CLOCK_MONOTONIC, nanoseconds), a destructive command may be
 // sent: the power reading the agent admitted is that old at most. 0: none.
+// On Windows the clock is GetTickCount64's, in nanoseconds (it counts
+// through sleep too), as the agent reads it.
 static unsigned long long not_after_ns = 0;
 
 static bool past_deadline(void) {
 #ifdef __APPLE__
     return not_after_ns && clock_gettime_nsec_np(CLOCK_MONOTONIC) > not_after_ns;
+#elif defined(_WIN32)
+    return not_after_ns && GetTickCount64() * 1000000ULL > not_after_ns;
 #else
     return false;
 #endif
@@ -179,8 +198,30 @@ static void own_start_time(long *sec, long *usec) {
         *sec  = (long)kp.kp_proc.p_starttime.tv_sec;
         *usec = (long)kp.kp_proc.p_starttime.tv_usec;
     }
+#elif defined(_WIN32)
+    // The creation time the kernel keeps, as the agent reads it
+    // (GetProcessTimes), in Unix seconds and microseconds.
+    FILETIME c, e, k, u;
+    if (GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) {
+        unsigned long long t     = ((unsigned long long)c.dwHighDateTime << 32) | c.dwLowDateTime;
+        const unsigned long long EPOCH = 116444736000000000ULL; // 1970 in FILETIME ticks
+        if (t > EPOCH) {
+            unsigned long long us = (t - EPOCH) / 10;
+            *sec                  = (long)(us / 1000000ULL);
+            *usec                 = (long)(us % 1000000ULL);
+        }
+    }
 #endif
 }
+
+#ifdef _WIN32
+// Started by an agent with no console: every console event is ignored, as
+// the signals are elsewhere (a logoff or shutdown still ends the process).
+static BOOL WINAPI ignore_console_event(DWORD type) {
+    (void)type;
+    return TRUE;
+}
+#endif
 
 // JSON string contents: quotes, backslashes and control characters escaped.
 static void json_escape(char *out, size_t cap, const char *in) {
@@ -205,11 +246,31 @@ static bool write_evidence(const char *name, const char *content, bool must_sync
     snprintf(tmp, sizeof(tmp), "%s/.%s.tmp-%d", evidence_dir, name, (int)getpid());
     snprintf(dst, sizeof(dst), "%s/%s", evidence_dir, name);
 #ifdef _WIN32
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return false;
-    bool ok = fwrite(content, 1, strlen(content), f) == strlen(content);
-    ok      = (fclose(f) == 0) && ok;
-    return ok && MoveFileExA(tmp, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    // Created only if nothing is there (a leftover, or anything put in its
+    // place, is deleted first, never written through), flushed to the disk,
+    // then moved into place with the move itself written through.
+    DeleteFileA(tmp);
+    HANDLE h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD  len = (DWORD)strlen(content), done = 0;
+    bool   ok  = true;
+    while (ok && done < len) {
+        DWORD w = 0;
+        ok      = WriteFile(h, content + done, len - done, &w, NULL) && w > 0;
+        done += w;
+    }
+    bool flushed = ok && FlushFileBuffers(h);
+    ok           = CloseHandle(h) && ok;
+    if (!ok || (!flushed && must_sync)) {
+        DeleteFileA(tmp);
+        return false;
+    }
+    if (!flushed) fprintf(stderr, "WARNING: the evidence file couldn't be flushed.\n");
+    if (!MoveFileExA(tmp, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileA(tmp);
+        return false;
+    }
+    return true;
 #else
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
@@ -283,6 +344,7 @@ static void ev_note(const char *stage, const char *detail) {
 
 // "0x03133200" or "51589632" (a macOS locationID: the bus in the top byte,
 // then a port per nibble), or "BUS-P.P.P".
+#ifndef _WIN32 // Windows takes a location path (win_devtree.c)
 static unsigned long long loc_numeric = 0; // the macOS locationID, when given that way
 
 static bool parse_location(const char *s, uint8_t *bus, uint8_t *ports, int *nports) {
@@ -314,6 +376,7 @@ static bool parse_location(const char *s, uint8_t *bus, uint8_t *ports, int *npo
     if (shift >= 0 && (id & ((1ULL << (shift + 4)) - 1)) != 0) return false;
     return *nports > 0;
 }
+#endif
 
 static void print_vidpid_table() {
     printf("Supported VID/PID pairs:\n");
@@ -348,7 +411,10 @@ static void print_usage(char *m_name) {
             "\n"
             "ak820pro options (github.com/jdlien/ak820-pro):\n"
             "  --location -L    Open only the device at this USB location: a macOS\n"
-            "                   locationID (0x03133200) or BUS-PORT.PORT (3-1.3.3.2)\n"
+            "                   locationID (0x03133200) or BUS-PORT.PORT (3-1.3.3.2);\n"
+            "                   on Windows the USB device's first location path\n"
+            "                   (PCIROOT(0)#...#USB(3)), found through the device tree\n"
+            "                   with nothing else opened (--sha256 and --reboot-only)\n"
             "  --sha256 -s      The image's SHA-256: the file is read once into memory,\n"
             "                   checked against it and --length before the device is\n"
             "                   opened, never padded, and flashed from memory\n"
@@ -357,11 +423,13 @@ static void print_usage(char *m_name) {
             "                   is erased\n"
             "  --evidence -e    A directory for writer.json (before the device is\n"
             "                   opened) and writer-result.json (at the end)\n"
-            "  --registry-id -I  macOS: the registry entry ID of the device at --location,\n"
+            "  --registry-id -I  macOS: the registry entry ID of the device at --location;\n"
+            "                   Windows: the USB device's last arrival time (a FILETIME);\n"
             "                   checked just before and after the open (required\n"
             "                   with --sha256 and --reboot-only)\n"
-            "  --not-after -N NS  macOS, with --sha256 (required there): no destructive\n"
-            "                   command after this CLOCK_MONOTONIC time, in nanoseconds\n"
+            "  --not-after -N NS  macOS and Windows, with --sha256 (required there): no\n"
+            "                   destructive command after this time, in nanoseconds:\n"
+            "                   CLOCK_MONOTONIC on the Mac, GetTickCount64 on Windows\n"
             "  --test-flip-byte -X OFFSET  With --sha256 and --evidence: flip one byte\n"
             "                   of the checked image before programming (a test of a\n"
             "                   retry: the board's checksum fails); named in writer.json\n"
@@ -1419,15 +1487,28 @@ int main(int argc, char *argv[]) {
     unsigned char *image     = NULL;
     uint8_t        loc_bus   = 0, loc_ports[8];
     int            loc_nport = 0;
+#ifdef _WIN32
+    (void)loc_bus; // the Mac's and libusb's location form only
+    (void)loc_ports;
+    (void)loc_nport;
+#endif
     if (evidence_dir) {
         // Started by an agent, detached: nothing but SIGKILL stops a flash
         // once it's begun, and the log is written line by line.
         setvbuf(stdout, NULL, _IOLBF, 0);
+#ifdef SIGHUP
         signal(SIGHUP, SIG_IGN);
+#endif
         signal(SIGINT, SIG_IGN);
         signal(SIGTERM, SIG_IGN);
 #ifdef SIGPIPE
         signal(SIGPIPE, SIG_IGN);
+#endif
+#ifdef _WIN32
+        // Windows' C runtime has no line buffering (_IOLBF is full
+        // buffering there): unbuffered, so the log is written line by line.
+        setvbuf(stdout, NULL, _IONBF, 0);
+        SetConsoleCtrlHandler(ignore_console_event, TRUE);
 #endif
         own_start_time(&ev_start_sec, &ev_start_usec);
         // Who started it: if it's still the parent when the result is
@@ -1460,16 +1541,23 @@ int main(int argc, char *argv[]) {
     // --debug prints each payload between the window's check and its send:
     // never with a checked flash.
     if (debug && checked) refuse("--debug can't be combined with --sha256");
-#if defined(__APPLE__) && defined(USE_LIBUSB)
+#if (defined(__APPLE__) && defined(USE_LIBUSB)) || defined(_WIN32)
     // The checked mode's erase waits on the admitted power's window.
     if (checked && !not_after_ns) refuse("--not-after is required with --sha256");
     if (past_deadline()) refuse("the power reading's window has passed: nothing opened");
 #endif
     if (evidence_dir && ev_start_sec == 0) refuse("this process's start time can't be read: no evidence without it");
     if (location) {
+#ifdef _WIN32
+        // A location path, found through the device tree; only the checked
+        // and reboot-only modes open by it.
+        if (!(checked || reboot_only)) refuse("--location needs --sha256 or --reboot-only on Windows");
+        if (strncmp(location, "PCIROOT(", 8) != 0 || strlen(location) > 1000) refuse("invalid --location: a Windows location path, PCIROOT(..)#..#USB(n)");
+#else
         if (!parse_location(location, &loc_bus, loc_ports, &loc_nport)) refuse("invalid --location");
 #ifndef USE_LIBUSB
         refuse("--location needs the libusb build (USE_LIBUSB=1)");
+#endif
 #endif
     }
     if (expect_id && !(checked || reboot_only)) refuse("--registry-id needs --sha256 or --reboot-only");
@@ -1482,6 +1570,10 @@ int main(int argc, char *argv[]) {
         // just before and just after the open (codex, F2's first verify).
         if (!expect_id) refuse("--registry-id is required with --sha256 and --reboot-only");
         if (!loc_numeric) refuse("--registry-id needs --location as a macOS locationID");
+#elif defined(_WIN32)
+        // The device the agent authorized, by its arrival time: checked
+        // just before and just after the open, as the Mac's registry entry.
+        if (!expect_id) refuse("--registry-id (the device's arrival time) is required with --sha256 and --reboot-only");
 #endif
     }
     if (reboot_only && (file_name || ev_file[0] || offset_given || flash_jumploader || reboot_requested)) {
@@ -1561,8 +1653,37 @@ int main(int argc, char *argv[]) {
         }
     }
 #endif
+#ifdef _WIN32
+    // The device the agent authorized, through the device tree: alone with
+    // its VID and PID on USB, at the location, with the arrival time it was
+    // given, and its one HID interface's path. Only that path is opened:
+    // hid_open(vid, pid) would open every HID device on the machine.
+    char win_path[1024] = "";
+    if (strict) {
+        unsigned long long now_id = 0;
+        char               why[256];
+        int                n = win_bootloader_at(vid, pid, location, &now_id, win_path, sizeof(win_path), why, sizeof(why));
+        if (n != 1 || now_id != expect_id || !win_path[0]) {
+            cleanup(NULL);
+            if (n == 1 && now_id && now_id != expect_id) {
+                ev_note("open", "the device at the location isn't the one the agent authorized");
+            } else if (n > 1) {
+                ev_note("open", "another device in update mode is on USB: which one is meant can't be known");
+            } else if (n == 0) {
+                ev_note("open", "no device in update mode at the location");
+            } else {
+                ev_note("open", why[0] ? why : "the device tree couldn't be read");
+            }
+            fprintf(stderr, "ERROR: %s\n", ev_detail);
+            write_result(EXIT_REFUSED);
+            exit(EXIT_REFUSED);
+        }
+    }
+#endif
 #ifdef USE_LIBUSB
 #define OPEN_DEVICE() (location ? hid_open_location(vid, pid, loc_bus, loc_ports, loc_nport, &elsewhere, strict) : hid_open(vid, pid, NULL))
+#elif defined(_WIN32)
+#define OPEN_DEVICE() (strict ? hid_open_path(win_path) : hid_open(vid, pid, NULL))
 #else
 #define OPEN_DEVICE() hid_open(vid, pid, NULL)
 #endif
@@ -1583,6 +1704,21 @@ int main(int argc, char *argv[]) {
         // Opened: still the same registry entry, so the handle is that device.
         uint64_t now_id = 0;
         if (registry_id_at(vid, pid, (uint32_t)loc_numeric, &now_id) != 1 || now_id != expect_id) {
+            cleanup(handle);
+            ev_note("open", "the device changed while it was opened");
+            fprintf(stderr, "ERROR: %s\n", ev_detail);
+            write_result(EXIT_REFUSED);
+            exit(EXIT_REFUSED);
+        }
+    }
+#endif
+#ifdef _WIN32
+    if (strict) {
+        // Opened: still the same device (alone, at the location, the same
+        // arrival, the same interface), so the handle is that device.
+        unsigned long long now_id = 0;
+        char               again[1024], why[256];
+        if (win_bootloader_at(vid, pid, location, &now_id, again, sizeof(again), why, sizeof(why)) != 1 || now_id != expect_id || strcmp(again, win_path) != 0) {
             cleanup(handle);
             ev_note("open", "the device changed while it was opened");
             fprintf(stderr, "ERROR: %s\n", ev_detail);
