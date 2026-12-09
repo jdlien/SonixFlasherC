@@ -99,7 +99,7 @@
 #define RETRY_DELAY_MS 100
 
 #define PROJECT_NAME "sonixflasher"
-#define PROJECT_VER "2.0.8-ak820pro.6"
+#define PROJECT_VER "2.0.8-ak820pro.7"
 
 uint16_t           BLANK_CHECKSUM   = 0x0000;
 uint16_t           CS0              = CS0_0;
@@ -142,6 +142,7 @@ static const char *ev_file          = "";
 static long        ev_start_sec = 0, ev_start_usec = 0;
 static unsigned long long ev_registry_id = 0; // --registry-id, named in writer.json
 static long               ev_test_flip   = -1; // --test-flip-byte, named in writer.json
+static int                ev_launcher    = 0;  // the parent at the start (writer.json)
 
 static void own_start_time(long *sec, long *usec) {
     *sec  = 0;
@@ -225,8 +226,9 @@ static bool write_writer(void) {
     snprintf(buf, sizeof(buf),
              "{\n  \"tool\": \"" PROJECT_NAME " " PROJECT_VER "\",\n  \"mode\": \"%s\",\n  \"pid\": %d,\n"
              "  \"start_sec\": %ld,\n  \"start_usec\": %ld,\n  \"sha256\": \"%s\",\n  \"length\": %ld,\n"
-             "  \"location\": \"%s\",\n  \"registry_id\": %llu,\n  \"test_flip\": %ld,\n  \"file\": \"%s\"\n}\n",
-             ev_mode, (int)getpid(), ev_start_sec, ev_start_usec, ev_sha, ev_length, loc, ev_registry_id, ev_test_flip, file);
+             "  \"location\": \"%s\",\n  \"registry_id\": %llu,\n  \"test_flip\": %ld,\n  \"launcher\": %d,\n"
+             "  \"file\": \"%s\"\n}\n",
+             ev_mode, (int)getpid(), ev_start_sec, ev_start_usec, ev_sha, ev_length, loc, ev_registry_id, ev_test_flip, ev_launcher, file);
     return write_evidence("writer.json", buf, true);
 }
 
@@ -239,9 +241,9 @@ static bool write_result(int code) {
              "{\n  \"pid\": %d,\n  \"start_sec\": %ld,\n  \"start_usec\": %ld,\n  \"mode\": \"%s\",\n"
              "  \"exit\": %d,\n  \"stage\": \"%s\",\n  \"cause\": \"%s\",\n  \"erase_started\": %s,\n  \"programmed\": %s,\n"
              "  \"checksum\": \"%s\",\n  \"rebooted\": %s,\n  \"sha256\": \"%s\",\n  \"detail\": \"%s\",\n"
-             "  \"ended_sec\": %ld\n}\n",
+             "  \"parent\": %d,\n  \"ended_sec\": %ld\n}\n",
              (int)getpid(), ev_start_sec, ev_start_usec, ev_mode, code, ev_stage, ev_cause, ev_erase_started ? "true" : "false",
-             ev_programmed ? "true" : "false", ev_checksum, ev_rebooted ? "true" : "false", ev_sha, detail, (long)time(NULL));
+             ev_programmed ? "true" : "false", ev_checksum, ev_rebooted ? "true" : "false", ev_sha, detail, (int)getppid(), (long)time(NULL));
     if (!write_evidence("writer-result.json", buf, false)) {
         fprintf(stderr, "ERROR: Could not write %s/writer-result.json.\n", evidence_dir);
         return false;
@@ -971,8 +973,11 @@ bool flash_buffer(hid_device *dev, const unsigned char *image, long fw_size) {
     uint32_t last_chunk = 0;
     for (long off = 0; off < fw_size; off += REPORT_SIZE) {
         memcpy(buf, image + off, REPORT_SIZE);
+        // The expectation from the checked image's bytes.
         checksum += checksum16(buf, REPORT_SIZE);
         memcpy(&last_chunk, buf + REPORT_SIZE - sizeof(uint32_t), sizeof(uint32_t));
+        // --test-flip-byte: only what's sent differs.
+        if (ev_test_flip >= off && ev_test_flip < off + REPORT_SIZE) buf[ev_test_flip - off] ^= 0x01;
         if (!hid_set_feature(dev, buf, REPORT_SIZE)) return false;
     }
     ev_programmed = true;
@@ -1368,6 +1373,10 @@ int main(int argc, char *argv[]) {
         signal(SIGPIPE, SIG_IGN);
 #endif
         own_start_time(&ev_start_sec, &ev_start_usec);
+        // Who started it: if it's still the parent when the result is
+        // written, that process reaps the exit; if not (a parent that died,
+        // and launchd's PID 1 in its place), nobody records it.
+        ev_launcher = (int)getppid();
     }
     // A harmless evidence writer for the agent's teardown test (S1): the same
     // evidence and signals as a flash, a line a second, and nothing opened,
@@ -1442,13 +1451,13 @@ int main(int argc, char *argv[]) {
         }
         if (!same) refuse("the file's SHA-256 isn't --sha256: nothing opened, nothing erased");
         printf("Image checked: %ld bytes, SHA-256 %s.\n", expect_len, ev_sha);
-        // A test of the agent's retry (the F2 gate): one byte of the checked
-        // image flipped before it's programmed, so the board's own checksum
-        // fails. Named in writer.json; never without --evidence.
+        // A test of the agent's retry (the F2 gate): one byte flipped in what
+        // is sent, never in the checked image the expected checksum comes
+        // from, so the board's own checksum fails (flash_buffer). Named in
+        // writer.json; never without --evidence.
         if (ev_test_flip >= 0) {
             if (!evidence_dir || ev_test_flip >= expect_len) refuse("--test-flip-byte needs --evidence and an offset inside the image");
-            image[ev_test_flip] ^= 0x01;
-            printf("TEST: byte 0x%lx flipped before programming; the board's checksum will fail.\n", ev_test_flip);
+            printf("TEST: byte 0x%lx flipped in transit; the board's checksum will fail.\n", ev_test_flip);
         }
     } else if (!reboot_only && file_name == NULL) {
         fprintf(stderr, "ERROR: filename cannot be null.\n");
