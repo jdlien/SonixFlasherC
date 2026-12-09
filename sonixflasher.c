@@ -134,6 +134,7 @@ static long        ev_length        = 0;
 static const char *ev_location      = "";
 static const char *ev_file          = "";
 static long        ev_start_sec = 0, ev_start_usec = 0;
+static unsigned long long ev_registry_id = 0; // --registry-id, named in writer.json
 
 static void own_start_time(long *sec, long *usec) {
     *sec  = 0;
@@ -217,8 +218,8 @@ static bool write_writer(void) {
     snprintf(buf, sizeof(buf),
              "{\n  \"tool\": \"" PROJECT_NAME " " PROJECT_VER "\",\n  \"mode\": \"%s\",\n  \"pid\": %d,\n"
              "  \"start_sec\": %ld,\n  \"start_usec\": %ld,\n  \"sha256\": \"%s\",\n  \"length\": %ld,\n"
-             "  \"location\": \"%s\",\n  \"file\": \"%s\"\n}\n",
-             ev_mode, (int)getpid(), ev_start_sec, ev_start_usec, ev_sha, ev_length, loc, file);
+             "  \"location\": \"%s\",\n  \"registry_id\": %llu,\n  \"file\": \"%s\"\n}\n",
+             ev_mode, (int)getpid(), ev_start_sec, ev_start_usec, ev_sha, ev_length, loc, ev_registry_id, file);
     return write_evidence("writer.json", buf, true);
 }
 
@@ -1289,6 +1290,7 @@ int main(int argc, char *argv[]) {
                     fprintf(stderr, "ERROR: invalid registry ID -'%s'.\n", optarg);
                     exit(EXIT_REFUSED);
                 }
+                ev_registry_id = expect_id;
                 break;
             case '?':
             default:
