@@ -99,7 +99,7 @@
 #define RETRY_DELAY_MS 100
 
 #define PROJECT_NAME "sonixflasher"
-#define PROJECT_VER "2.0.8-ak820pro.2"
+#define PROJECT_VER "2.0.8-ak820pro.3"
 
 uint16_t           BLANK_CHECKSUM   = 0x0000;
 uint16_t           CS0              = CS0_0;
@@ -167,7 +167,7 @@ static void json_escape(char *out, size_t cap, const char *in) {
 }
 
 // Write-then-rename, synced, so a reader sees all of a file or none of it.
-static bool write_evidence(const char *name, const char *content) {
+static bool write_evidence(const char *name, const char *content, bool must_sync) {
     char tmp[4096], dst[4096];
     snprintf(tmp, sizeof(tmp), "%s/.%s.tmp-%d", evidence_dir, name, (int)getpid());
     snprintf(dst, sizeof(dst), "%s/%s", evidence_dir, name);
@@ -195,13 +195,16 @@ static bool write_evidence(const char *name, const char *content) {
         unlink(tmp);
         return false;
     }
-    // Renamed into place: what the file says is the outcome. A failed sync
-    // of the directory risks only its loss at a crash (read as no result,
-    // which holds), never a different answer; so it's a warning, and the
-    // exit status always agrees with the file (codex, F2's first verify).
-    int dfd = open(evidence_dir, O_RDONLY);
-    if (dfd < 0 || fsync(dfd) != 0) fprintf(stderr, "WARNING: the evidence directory couldn't be synced.\n");
+    // writer.json must be durable before the device is opened: a failed
+    // sync refuses. The result, once renamed into place, is the outcome: a
+    // failed sync risks only its loss at a crash (read as no result, which
+    // holds), never a different answer; so it's a warning there, and the
+    // exit status always agrees with the file (codex, F2's verifies).
+    int  dfd    = open(evidence_dir, O_RDONLY);
+    bool synced = dfd >= 0 && fsync(dfd) == 0;
     if (dfd >= 0) close(dfd);
+    if (!synced && must_sync) return false;
+    if (!synced) fprintf(stderr, "WARNING: the evidence directory couldn't be synced.\n");
     return true;
 #endif
 }
@@ -216,7 +219,7 @@ static bool write_writer(void) {
              "  \"start_sec\": %ld,\n  \"start_usec\": %ld,\n  \"sha256\": \"%s\",\n  \"length\": %ld,\n"
              "  \"location\": \"%s\",\n  \"file\": \"%s\"\n}\n",
              ev_mode, (int)getpid(), ev_start_sec, ev_start_usec, ev_sha, ev_length, loc, file);
-    return write_evidence("writer.json", buf);
+    return write_evidence("writer.json", buf, true);
 }
 
 // writer-result.json: how it ended. Written last, after the device is closed.
@@ -231,7 +234,7 @@ static bool write_result(int code) {
              "  \"ended_sec\": %ld\n}\n",
              (int)getpid(), ev_start_sec, ev_start_usec, ev_mode, code, ev_stage, ev_erase_started ? "true" : "false",
              ev_programmed ? "true" : "false", ev_checksum, ev_rebooted ? "true" : "false", ev_sha, detail, (long)time(NULL));
-    if (!write_evidence("writer-result.json", buf)) {
+    if (!write_evidence("writer-result.json", buf, false)) {
         fprintf(stderr, "ERROR: Could not write %s/writer-result.json.\n", evidence_dir);
         return false;
     }
@@ -319,6 +322,11 @@ static void print_usage(char *m_name) {
             "                   is erased\n"
             "  --evidence -e    A directory for writer.json (before the device is\n"
             "                   opened) and writer-result.json (at the end)\n"
+            "  --registry-id -I  macOS: the registry entry ID of the device at --location,\n"
+            "                   checked just before and after the open (required\n"
+            "                   with --sha256 and --reboot-only)\n"
+            "  --test-writer -T SECONDS  With --evidence only: write the evidence and\n"
+            "                   wait, opening nothing (the agent's teardown test)\n"
             "  Exit: 0 done, 1 failed after the device was opened, 2 refused before it.\n"
             "\n"
             "Examples: \n"
@@ -1162,6 +1170,7 @@ int main(int argc, char *argv[]) {
     bool        reboot_only  = false;
     bool        offset_given = false;
     unsigned long long expect_id = 0;
+    long               test_secs = 0;
 
     if (argc < 2) {
         print_usage(PROJECT_NAME);
@@ -1184,10 +1193,11 @@ int main(int argc, char *argv[]) {
                                  {"reboot-only", no_argument, NULL, 'R'},
                                  {"evidence", required_argument, NULL, 'e'},
                                  {"registry-id", required_argument, NULL, 'I'},
+                                 {"test-writer", required_argument, NULL, 'T'},
                                  {NULL, 0, 0, 0}};
     // clang-format on
 
-    while ((opt = getopt_long(argc, argv, "hlVv:o:r:f:jdkL:s:n:Re:I:", longoptions, &opt_index)) != -1) {
+    while ((opt = getopt_long(argc, argv, "hlVv:o:r:f:jdkL:s:n:Re:I:T:", longoptions, &opt_index)) != -1) {
         switch (opt) {
             case 'h': // Show help
                 print_usage(PROJECT_NAME);
@@ -1263,6 +1273,15 @@ int main(int argc, char *argv[]) {
             case 'e':
                 evidence_dir = optarg;
                 break;
+            case 'T':
+                errno     = 0;
+                test_secs = strtol(optarg, &endptr, 0);
+                if (errno == ERANGE || *endptr != '\0' || test_secs < 1 || test_secs > 600) {
+                    fprintf(stderr, "ERROR: invalid --test-writer seconds -'%s'.\n", optarg);
+                    exit(EXIT_REFUSED);
+                }
+                ev_mode = "test";
+                break;
             case 'I':
                 errno     = 0;
                 expect_id = strtoull(optarg, &endptr, 0);
@@ -1311,6 +1330,23 @@ int main(int argc, char *argv[]) {
 #endif
         own_start_time(&ev_start_sec, &ev_start_usec);
     }
+    // A harmless evidence writer for the agent's teardown test (S1): the same
+    // evidence and signals as a flash, a line a second, and nothing opened,
+    // initialized or sent. Never a flash: the agent judges only mode "flash".
+    if (test_secs) {
+        if (!evidence_dir) refuse("--test-writer needs --evidence");
+        if (vid || pid || location || expect_sha || expect_len || reboot_only || file_name || expect_id || offset_given) {
+            refuse("--test-writer takes only --evidence");
+        }
+        if (ev_start_sec == 0) refuse("this process's start time can't be read: no evidence without it");
+        if (!write_writer()) refuse("can't write writer.json in the --evidence directory");
+        for (long i = 1; i <= test_secs; i++) {
+            sleep(1);
+            printf("test writer %d: %ld of %ld\n", (int)getpid(), i, test_secs);
+        }
+        ev_note("done", "a test writer: nothing opened");
+        exit(write_result(0) ? 0 : EXIT_UNRECORDED);
+    }
     // Each option checked on its own, so none is silently dropped.
     if (evidence_dir && !checked && !reboot_only) refuse("--evidence needs --sha256 or --reboot-only");
     if (expect_len && !checked) refuse("--length needs --sha256");
@@ -1326,7 +1362,7 @@ int main(int argc, char *argv[]) {
         if (checked && reboot_only) refuse("--sha256 and --reboot-only can't be combined");
         if (vid == 0 || pid == 0) refuse("--vidpid is required");
         if (!location) refuse("--location is required with --sha256 and --reboot-only");
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(USE_LIBUSB)
         // The device the agent authorized, by its registry entry: checked
         // just before and just after the open (codex, F2's first verify).
         if (!expect_id) refuse("--registry-id is required with --sha256 and --reboot-only");
@@ -1389,7 +1425,7 @@ int main(int argc, char *argv[]) {
     printf("Opening device...\n");
     int  elsewhere = 0;
     bool strict    = checked || reboot_only;
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(USE_LIBUSB)
     if (strict) {
         uint64_t now_id = 0;
         int      n      = registry_id_at(vid, pid, (uint32_t)loc_numeric, &now_id);
@@ -1419,7 +1455,7 @@ int main(int argc, char *argv[]) {
         write_result(EXIT_REFUSED);
         exit(EXIT_REFUSED);
     }
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(USE_LIBUSB)
     if (strict) {
         // Opened: still the same registry entry, so the handle is that device.
         uint64_t now_id = 0;
