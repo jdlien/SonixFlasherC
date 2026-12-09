@@ -130,3 +130,53 @@ hid_device* hid_open_location(uint16_t vendor_id, uint16_t product_id, uint8_t b
     libusb_free_device_list(list, 1);
     return handle;
 }
+
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+
+// The registry entry ID of the one USB device with this VID and PID at this
+// macOS locationID, read from the registry with nothing opened: 1 and *out
+// set when exactly one is there, 0 when none, -1 on an error or several.
+int registry_id_at(uint16_t vendor_id, uint16_t product_id, uint32_t location, uint64_t *out) {
+    CFMutableDictionaryRef m = IOServiceMatching("IOUSBHostDevice");
+    if (!m) return -1;
+    int v = vendor_id, p = product_id;
+    CFNumberRef nv = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &v);
+    CFNumberRef np = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &p);
+    if (!nv || !np) {
+        if (nv) CFRelease(nv);
+        if (np) CFRelease(np);
+        CFRelease(m);
+        return -1;
+    }
+    CFDictionarySetValue(m, CFSTR("idVendor"), nv);
+    CFDictionarySetValue(m, CFSTR("idProduct"), np);
+    CFRelease(nv);
+    CFRelease(np);
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, m, &it) != KERN_SUCCESS) return -1; // consumes m
+    int           found = 0;
+    io_service_t  s;
+    while ((s = IOIteratorNext(it))) {
+        CFTypeRef loc = IORegistryEntryCreateCFProperty(s, CFSTR("locationID"), kCFAllocatorDefault, 0);
+        uint32_t  l   = 0;
+        bool      ok  = loc && CFGetTypeID(loc) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)loc, kCFNumberSInt32Type, &l);
+        if (loc) CFRelease(loc);
+        if (!ok) {
+            found = -1;
+        } else if (l == location && found >= 0) {
+            uint64_t id = 0;
+            if (IORegistryEntryGetRegistryEntryID(s, &id) != KERN_SUCCESS || found == 1) {
+                found = -1;
+            } else {
+                *out  = id;
+                found = 1;
+            }
+        }
+        IOObjectRelease(s);
+    }
+    IOObjectRelease(it);
+    return found;
+}
+#endif

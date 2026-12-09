@@ -99,7 +99,7 @@
 #define RETRY_DELAY_MS 100
 
 #define PROJECT_NAME "sonixflasher"
-#define PROJECT_VER "2.0.8-ak820pro.1"
+#define PROJECT_VER "2.0.8-ak820pro.2"
 
 uint16_t           BLANK_CHECKSUM   = 0x0000;
 uint16_t           CS0              = CS0_0;
@@ -195,11 +195,14 @@ static bool write_evidence(const char *name, const char *content) {
         unlink(tmp);
         return false;
     }
+    // Renamed into place: what the file says is the outcome. A failed sync
+    // of the directory risks only its loss at a crash (read as no result,
+    // which holds), never a different answer; so it's a warning, and the
+    // exit status always agrees with the file (codex, F2's first verify).
     int dfd = open(evidence_dir, O_RDONLY);
-    if (dfd < 0) return false;
-    bool synced = fsync(dfd) == 0;
-    close(dfd);
-    return synced;
+    if (dfd < 0 || fsync(dfd) != 0) fprintf(stderr, "WARNING: the evidence directory couldn't be synced.\n");
+    if (dfd >= 0) close(dfd);
+    return true;
 #endif
 }
 
@@ -242,6 +245,8 @@ static void ev_note(const char *stage, const char *detail) {
 
 // "0x03133200" or "51589632" (a macOS locationID: the bus in the top byte,
 // then a port per nibble), or "BUS-P.P.P".
+static unsigned long long loc_numeric = 0; // the macOS locationID, when given that way
+
 static bool parse_location(const char *s, uint8_t *bus, uint8_t *ports, int *nports) {
     char *end = NULL;
     *nports   = 0;
@@ -259,6 +264,7 @@ static bool parse_location(const char *s, uint8_t *bus, uint8_t *ports, int *npo
     }
     unsigned long long id = strtoull(s, &end, 0);
     if (end == s || *end != '\0' || id == 0 || id > 0xFFFFFFFFULL) return false;
+    loc_numeric = id;
     *bus = (uint8_t)(id >> 24);
     int shift;
     for (shift = 20; shift >= 0; shift -= 4) {
@@ -1155,6 +1161,7 @@ int main(int argc, char *argv[]) {
     long        expect_len   = 0;
     bool        reboot_only  = false;
     bool        offset_given = false;
+    unsigned long long expect_id = 0;
 
     if (argc < 2) {
         print_usage(PROJECT_NAME);
@@ -1176,10 +1183,11 @@ int main(int argc, char *argv[]) {
                                  {"length", required_argument, NULL, 'n'},
                                  {"reboot-only", no_argument, NULL, 'R'},
                                  {"evidence", required_argument, NULL, 'e'},
+                                 {"registry-id", required_argument, NULL, 'I'},
                                  {NULL, 0, 0, 0}};
     // clang-format on
 
-    while ((opt = getopt_long(argc, argv, "hlVv:o:r:f:jdkL:s:n:Re:", longoptions, &opt_index)) != -1) {
+    while ((opt = getopt_long(argc, argv, "hlVv:o:r:f:jdkL:s:n:Re:I:", longoptions, &opt_index)) != -1) {
         switch (opt) {
             case 'h': // Show help
                 print_usage(PROJECT_NAME);
@@ -1255,6 +1263,14 @@ int main(int argc, char *argv[]) {
             case 'e':
                 evidence_dir = optarg;
                 break;
+            case 'I':
+                errno     = 0;
+                expect_id = strtoull(optarg, &endptr, 0);
+                if (errno == ERANGE || *endptr != '\0' || expect_id == 0) {
+                    fprintf(stderr, "ERROR: invalid registry ID -'%s'.\n", optarg);
+                    exit(EXIT_REFUSED);
+                }
+                break;
             case '?':
             default:
                 switch (optopt) {
@@ -1305,10 +1321,17 @@ int main(int argc, char *argv[]) {
         refuse("--location needs the libusb build (USE_LIBUSB=1)");
 #endif
     }
+    if (expect_id && !(checked || reboot_only)) refuse("--registry-id needs --sha256 or --reboot-only");
     if (checked || reboot_only) {
         if (checked && reboot_only) refuse("--sha256 and --reboot-only can't be combined");
         if (vid == 0 || pid == 0) refuse("--vidpid is required");
         if (!location) refuse("--location is required with --sha256 and --reboot-only");
+#ifdef __APPLE__
+        // The device the agent authorized, by its registry entry: checked
+        // just before and just after the open (codex, F2's first verify).
+        if (!expect_id) refuse("--registry-id is required with --sha256 and --reboot-only");
+        if (!loc_numeric) refuse("--registry-id needs --location as a macOS locationID");
+#endif
     }
     if (reboot_only && (file_name || ev_file[0] || offset_given || flash_jumploader || reboot_requested)) {
         refuse("--reboot-only takes no file, offset, jumploader or OEM reboot");
@@ -1366,6 +1389,19 @@ int main(int argc, char *argv[]) {
     printf("Opening device...\n");
     int  elsewhere = 0;
     bool strict    = checked || reboot_only;
+#ifdef __APPLE__
+    if (strict) {
+        uint64_t now_id = 0;
+        int      n      = registry_id_at(vid, pid, (uint32_t)loc_numeric, &now_id);
+        if (n != 1 || now_id != expect_id) {
+            cleanup(NULL);
+            ev_note("open", n == 1 ? "the device at the location isn't the one the agent authorized" : "no single device in update mode at the location");
+            fprintf(stderr, "ERROR: %s\n", ev_detail);
+            write_result(EXIT_REFUSED);
+            exit(EXIT_REFUSED);
+        }
+    }
+#endif
 #ifdef USE_LIBUSB
 #define OPEN_DEVICE() (location ? hid_open_location(vid, pid, loc_bus, loc_ports, loc_nport, &elsewhere, strict) : hid_open(vid, pid, NULL))
 #else
@@ -1383,6 +1419,19 @@ int main(int argc, char *argv[]) {
         write_result(EXIT_REFUSED);
         exit(EXIT_REFUSED);
     }
+#ifdef __APPLE__
+    if (strict) {
+        // Opened: still the same registry entry, so the handle is that device.
+        uint64_t now_id = 0;
+        if (registry_id_at(vid, pid, (uint32_t)loc_numeric, &now_id) != 1 || now_id != expect_id) {
+            cleanup(handle);
+            ev_note("open", "the device changed while it was opened");
+            fprintf(stderr, "ERROR: %s\n", ev_detail);
+            write_result(EXIT_REFUSED);
+            exit(EXIT_REFUSED);
+        }
+    }
+#endif
 
     uint8_t attempt_no = 1;
     while (handle == NULL && attempt_no <= MAX_ATTEMPTS) // Try {MAX ATTEMPTS} to connect to device.
