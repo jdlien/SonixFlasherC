@@ -99,7 +99,7 @@
 #define RETRY_DELAY_MS 100
 
 #define PROJECT_NAME "sonixflasher"
-#define PROJECT_VER "2.0.8-ak820pro.7"
+#define PROJECT_VER "2.0.8-ak820pro.8"
 
 uint16_t           BLANK_CHECKSUM   = 0x0000;
 uint16_t           CS0              = CS0_0;
@@ -143,6 +143,29 @@ static long        ev_start_sec = 0, ev_start_usec = 0;
 static unsigned long long ev_registry_id = 0; // --registry-id, named in writer.json
 static long               ev_test_flip   = -1; // --test-flip-byte, named in writer.json
 static int                ev_launcher    = 0;  // the parent at the start (writer.json)
+
+// The parent's PID, for the evidence (informational): 0 where there is none
+// to ask for (Windows).
+static int parent_pid(void) {
+#ifdef _WIN32
+    return 0;
+#else
+    return (int)getppid();
+#endif
+}
+
+// --not-after: the last moment, on the clock that keeps counting while the
+// Mac sleeps (CLOCK_MONOTONIC, nanoseconds), a destructive command may be
+// sent: the power reading the agent admitted is that old at most. 0: none.
+static unsigned long long not_after_ns = 0;
+
+static bool past_deadline(void) {
+#ifdef __APPLE__
+    return not_after_ns && clock_gettime_nsec_np(CLOCK_MONOTONIC) > not_after_ns;
+#else
+    return false;
+#endif
+}
 
 static void own_start_time(long *sec, long *usec) {
     *sec  = 0;
@@ -243,7 +266,7 @@ static bool write_result(int code) {
              "  \"checksum\": \"%s\",\n  \"rebooted\": %s,\n  \"sha256\": \"%s\",\n  \"detail\": \"%s\",\n"
              "  \"parent\": %d,\n  \"ended_sec\": %ld\n}\n",
              (int)getpid(), ev_start_sec, ev_start_usec, ev_mode, code, ev_stage, ev_cause, ev_erase_started ? "true" : "false",
-             ev_programmed ? "true" : "false", ev_checksum, ev_rebooted ? "true" : "false", ev_sha, detail, (int)getppid(), (long)time(NULL));
+             ev_programmed ? "true" : "false", ev_checksum, ev_rebooted ? "true" : "false", ev_sha, detail, parent_pid(), (long)time(NULL));
     if (!write_evidence("writer-result.json", buf, false)) {
         fprintf(stderr, "ERROR: Could not write %s/writer-result.json.\n", evidence_dir);
         return false;
@@ -336,6 +359,8 @@ static void print_usage(char *m_name) {
             "  --registry-id -I  macOS: the registry entry ID of the device at --location,\n"
             "                   checked just before and after the open (required\n"
             "                   with --sha256 and --reboot-only)\n"
+            "  --not-after -N NS  macOS, with --sha256 (required there): no destructive\n"
+            "                   command after this CLOCK_MONOTONIC time, in nanoseconds\n"
             "  --test-flip-byte -X OFFSET  With --sha256 and --evidence: flip one byte\n"
             "                   of the checked image before programming (a test of a\n"
             "                   retry: the board's checksum fails); named in writer.json\n"
@@ -1229,10 +1254,11 @@ int main(int argc, char *argv[]) {
                                  {"registry-id", required_argument, NULL, 'I'},
                                  {"test-writer", required_argument, NULL, 'T'},
                                  {"test-flip-byte", required_argument, NULL, 'X'},
+                                 {"not-after", required_argument, NULL, 'N'},
                                  {NULL, 0, 0, 0}};
     // clang-format on
 
-    while ((opt = getopt_long(argc, argv, "hlVv:o:r:f:jdkL:s:n:Re:I:T:X:", longoptions, &opt_index)) != -1) {
+    while ((opt = getopt_long(argc, argv, "hlVv:o:r:f:jdkL:s:n:Re:I:T:X:N:", longoptions, &opt_index)) != -1) {
         switch (opt) {
             case 'h': // Show help
                 print_usage(PROJECT_NAME);
@@ -1317,6 +1343,14 @@ int main(int argc, char *argv[]) {
                 }
                 ev_mode = "test";
                 break;
+            case 'N':
+                errno        = 0;
+                not_after_ns = strtoull(optarg, &endptr, 0);
+                if (errno == ERANGE || *endptr != '\0' || not_after_ns == 0) {
+                    fprintf(stderr, "ERROR: invalid --not-after -'%s'.\n", optarg);
+                    exit(EXIT_REFUSED);
+                }
+                break;
             case 'X':
                 errno        = 0;
                 ev_test_flip = strtol(optarg, &endptr, 0);
@@ -1376,7 +1410,7 @@ int main(int argc, char *argv[]) {
         // Who started it: if it's still the parent when the result is
         // written, that process reaps the exit; if not (a parent that died,
         // and launchd's PID 1 in its place), nobody records it.
-        ev_launcher = (int)getppid();
+        ev_launcher = parent_pid();
     }
     // A harmless evidence writer for the agent's teardown test (S1): the same
     // evidence and signals as a flash, a line a second, and nothing opened,
@@ -1399,6 +1433,12 @@ int main(int argc, char *argv[]) {
     if (evidence_dir && !checked && !reboot_only) refuse("--evidence needs --sha256 or --reboot-only");
     if (expect_len && !checked) refuse("--length needs --sha256");
     if (ev_test_flip >= 0 && !checked) refuse("--test-flip-byte needs --sha256");
+    if (not_after_ns && !checked) refuse("--not-after needs --sha256");
+#if defined(__APPLE__) && defined(USE_LIBUSB)
+    // The checked mode's erase waits on the admitted power's window.
+    if (checked && !not_after_ns) refuse("--not-after is required with --sha256");
+    if (past_deadline()) refuse("the power reading's window has passed: nothing opened");
+#endif
     if (evidence_dir && ev_start_sec == 0) refuse("this process's start time can't be read: no evidence without it");
     if (location) {
         if (!parse_location(location, &loc_bus, loc_ports, &loc_nport)) refuse("invalid --location");
@@ -1573,6 +1613,14 @@ int main(int argc, char *argv[]) {
             snprintf(ev_detail, sizeof(ev_detail), "the image doesn't fit this chip's %ld bytes", MAX_FIRMWARE);
             error(handle);
         }
+        // The last moment before anything changes: the power reading the
+        // agent admitted must still be inside its window (a Mac that slept
+        // since can't vouch for the battery). Opened and asked, nothing
+        // changed: a failure at init.
+        if (past_deadline()) {
+            snprintf(ev_detail, sizeof(ev_detail), "the power reading's window passed before the erase: nothing changed");
+            error(handle);
+        }
         if (cs_level != 0) {
             printf("Resetting Code Security from CS%d to CS%d...\n", cs_level, 0);
             ev_erase_started = true;
@@ -1582,6 +1630,10 @@ int main(int argc, char *argv[]) {
         if (!ok) error(handle);
         sleep(1);
         if (chip != SN240B && chip != SN260) {
+            if (past_deadline()) {
+                snprintf(ev_detail, sizeof(ev_detail), "the power reading's window passed before the erase");
+                error(handle);
+            }
             ev_erase_started = true;
             ev_note("erase", NULL);
             ok = erase_flash(handle, 0, USER_ROM_PAGES, BLANK_CHECKSUM);
