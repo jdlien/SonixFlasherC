@@ -102,7 +102,7 @@
 #define RETRY_DELAY_MS 100
 
 #define PROJECT_NAME "sonixflasher"
-#define PROJECT_VER "2.0.8-ak820pro.11"
+#define PROJECT_VER "2.0.8-ak820pro.12"
 
 uint16_t           BLANK_CHECKSUM   = 0x0000;
 uint16_t           CS0              = CS0_0;
@@ -1291,6 +1291,13 @@ char *get_full_path(const char *file_name) {
     return full_path;
 }
 
+// strtoull takes a sign (a '-' wraps to a huge number) and leading
+// whitespace; a number given to this tool starts with a digit, or it's
+// refused.
+static bool starts_with_digit(const char *s) {
+    return s && s[0] >= '0' && s[0] <= '9';
+}
+
 // Refused before the device was opened: nothing touched.
 static void refuse(const char *why) {
     fprintf(stderr, "ERROR: %s\n", why);
@@ -1437,7 +1444,7 @@ int main(int argc, char *argv[]) {
             case 'N':
                 errno        = 0;
                 not_after_ns = strtoull(optarg, &endptr, 0);
-                if (errno == ERANGE || *endptr != '\0' || not_after_ns == 0) {
+                if (!starts_with_digit(optarg) || errno == ERANGE || *endptr != '\0' || not_after_ns == 0) {
                     fprintf(stderr, "ERROR: invalid --not-after -'%s'.\n", optarg);
                     exit(EXIT_REFUSED);
                 }
@@ -1453,7 +1460,7 @@ int main(int argc, char *argv[]) {
             case 'I':
                 errno     = 0;
                 expect_id = strtoull(optarg, &endptr, 0);
-                if (errno == ERANGE || *endptr != '\0' || expect_id == 0) {
+                if (!starts_with_digit(optarg) || errno == ERANGE || *endptr != '\0' || expect_id == 0) {
                     fprintf(stderr, "ERROR: invalid registry ID -'%s'.\n", optarg);
                     exit(EXIT_REFUSED);
                 }
