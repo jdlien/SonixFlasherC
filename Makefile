@@ -58,7 +58,7 @@ endif
 ############# common
 
 CFLAGS+=-Wall
-OBJS += sonixflasher.o
+OBJS += sonixflasher.o sha256.o
 
 all: sonixflasher
 

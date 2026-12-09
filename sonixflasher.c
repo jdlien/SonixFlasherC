@@ -7,12 +7,22 @@
 #include <unistd.h>
 #include <errno.h>
 
+#include <signal.h>
+#include <time.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <limits.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
+#include "sha256.h"
 
 #ifdef USE_LIBUSB
 #include "hid_wrappers.h"
@@ -89,7 +99,7 @@
 #define RETRY_DELAY_MS 100
 
 #define PROJECT_NAME "sonixflasher"
-#define PROJECT_VER "2.0.8"
+#define PROJECT_VER "2.0.8-ak820pro.1"
 
 uint16_t           BLANK_CHECKSUM   = 0x0000;
 uint16_t           CS0              = CS0_0;
@@ -102,6 +112,163 @@ static uint16_t    code_option      = 0x0000; // Initial Code Option Table
 int                chip;
 int                cs_level;
 const unsigned int known_isp_pids[] = {SN229_PID, SN239_PID, SN249_PID, SN248B_PID, SN248C_PID, SN268_PID, SN289_PID, SN299_PID};
+
+// ---- ak820pro (github.com/jdlien/ak820-pro): the image checked in memory
+// before the erase (--sha256, --length), one device by its USB location
+// (--location), back to user mode with nothing erased (--reboot-only), and
+// evidence files for the agent that starts this (--evidence). Without those
+// options sonixflasher behaves as upstream's.
+
+#define EXIT_REFUSED 2 // refused before the device was opened: nothing touched
+
+static const char *evidence_dir     = NULL;
+static const char *ev_mode          = "flash";
+static const char *ev_stage         = "start"; // the last stage reached
+static bool        ev_erase_started = false;   // the board may have been changed
+static bool        ev_programmed    = false;   // every chunk sent
+static const char *ev_checksum      = "none";  // "ok", "failed" or "none"
+static bool        ev_rebooted      = false;
+static char        ev_detail[256]   = "";
+static char        ev_sha[65]       = "";
+static long        ev_length        = 0;
+static const char *ev_location      = "";
+static const char *ev_file          = "";
+static long        ev_start_sec = 0, ev_start_usec = 0;
+
+static void own_start_time(long *sec, long *usec) {
+    *sec  = 0;
+    *usec = 0;
+#ifdef __APPLE__
+    struct kinfo_proc kp;
+    size_t            len    = sizeof(kp);
+    int               mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid()};
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) == 0 && len == sizeof(kp)) {
+        *sec  = (long)kp.kp_proc.p_starttime.tv_sec;
+        *usec = (long)kp.kp_proc.p_starttime.tv_usec;
+    }
+#endif
+}
+
+// JSON string contents: quotes, backslashes and control characters escaped.
+static void json_escape(char *out, size_t cap, const char *in) {
+    size_t o = 0;
+    for (; *in && o + 7 < cap; in++) {
+        unsigned char c = (unsigned char)*in;
+        if (c == '"' || c == '\\') {
+            out[o++] = '\\';
+            out[o++] = (char)c;
+        } else if (c < 0x20) {
+            o += (size_t)snprintf(out + o, cap - o, "\\u%04x", c);
+        } else {
+            out[o++] = (char)c;
+        }
+    }
+    out[o] = 0;
+}
+
+// Write-then-rename, synced, so a reader sees all of a file or none of it.
+static bool write_evidence(const char *name, const char *content) {
+    char tmp[4096], dst[4096];
+    snprintf(tmp, sizeof(tmp), "%s/.%s.tmp-%d", evidence_dir, name, (int)getpid());
+    snprintf(dst, sizeof(dst), "%s/%s", evidence_dir, name);
+#ifdef _WIN32
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return false;
+    bool ok = fwrite(content, 1, strlen(content), f) == strlen(content);
+    ok      = (fclose(f) == 0) && ok;
+    return ok && MoveFileExA(tmp, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+#else
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+    if (fd < 0) return false;
+    size_t len = strlen(content), done = 0;
+    while (done < len) {
+        ssize_t w = write(fd, content + done, len - done);
+        if (w <= 0) {
+            close(fd);
+            unlink(tmp);
+            return false;
+        }
+        done += (size_t)w;
+    }
+    if (fsync(fd) != 0 || close(fd) != 0 || rename(tmp, dst) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    int dfd = open(evidence_dir, O_RDONLY);
+    if (dfd >= 0) {
+        fsync(dfd);
+        close(dfd);
+    }
+    return true;
+#endif
+}
+
+// writer.json: who is about to open the device, and with which image.
+static bool write_writer(void) {
+    char file[2048], loc[256], buf[4096];
+    json_escape(file, sizeof(file), ev_file);
+    json_escape(loc, sizeof(loc), ev_location);
+    snprintf(buf, sizeof(buf),
+             "{\n  \"tool\": \"" PROJECT_NAME " " PROJECT_VER "\",\n  \"mode\": \"%s\",\n  \"pid\": %d,\n"
+             "  \"start_sec\": %ld,\n  \"start_usec\": %ld,\n  \"sha256\": \"%s\",\n  \"length\": %ld,\n"
+             "  \"location\": \"%s\",\n  \"file\": \"%s\"\n}\n",
+             ev_mode, (int)getpid(), ev_start_sec, ev_start_usec, ev_sha, ev_length, loc, file);
+    return write_evidence("writer.json", buf);
+}
+
+// writer-result.json: how it ended. Written last, after the device is closed.
+static void write_result(int code) {
+    if (!evidence_dir) return;
+    char detail[600], buf[2048];
+    json_escape(detail, sizeof(detail), ev_detail);
+    snprintf(buf, sizeof(buf),
+             "{\n  \"pid\": %d,\n  \"start_sec\": %ld,\n  \"start_usec\": %ld,\n  \"mode\": \"%s\",\n"
+             "  \"exit\": %d,\n  \"stage\": \"%s\",\n  \"erase_started\": %s,\n  \"programmed\": %s,\n"
+             "  \"checksum\": \"%s\",\n  \"rebooted\": %s,\n  \"sha256\": \"%s\",\n  \"detail\": \"%s\",\n"
+             "  \"ended_sec\": %ld\n}\n",
+             (int)getpid(), ev_start_sec, ev_start_usec, ev_mode, code, ev_stage, ev_erase_started ? "true" : "false",
+             ev_programmed ? "true" : "false", ev_checksum, ev_rebooted ? "true" : "false", ev_sha, detail, (long)time(NULL));
+    if (!write_evidence("writer-result.json", buf)) {
+        fprintf(stderr, "ERROR: Could not write %s/writer-result.json.\n", evidence_dir);
+    }
+}
+
+static void ev_note(const char *stage, const char *detail) {
+    ev_stage = stage;
+    if (detail) snprintf(ev_detail, sizeof(ev_detail), "%s", detail);
+}
+
+// "0x03133200" or "51589632" (a macOS locationID: the bus in the top byte,
+// then a port per nibble), or "BUS-P.P.P".
+static bool parse_location(const char *s, uint8_t *bus, uint8_t *ports, int *nports) {
+    char *end = NULL;
+    *nports   = 0;
+    if (strchr(s, '-')) {
+        unsigned long b = strtoul(s, &end, 10);
+        if (end == s || *end != '-' || b > 255) return false;
+        *bus = (uint8_t)b;
+        do {
+            const char   *start = end + 1;
+            unsigned long p     = strtoul(start, &end, 10);
+            if (end == start || p == 0 || p > 255 || *nports == 7) return false;
+            ports[(*nports)++] = (uint8_t)p;
+        } while (*end == '.');
+        return *end == '\0';
+    }
+    unsigned long long id = strtoull(s, &end, 0);
+    if (end == s || *end != '\0' || id == 0 || id > 0xFFFFFFFFULL) return false;
+    *bus = (uint8_t)(id >> 24);
+    int shift;
+    for (shift = 20; shift >= 0; shift -= 4) {
+        uint8_t nib = (uint8_t)((id >> shift) & 0xF);
+        if (!nib) break;
+        ports[(*nports)++] = nib;
+    }
+    // Nothing after the first empty nibble.
+    if (shift >= 0 && (id & ((1ULL << (shift + 4)) - 1)) != 0) return false;
+    return *nports > 0;
+}
 
 static void print_vidpid_table() {
     printf("Supported VID/PID pairs:\n");
@@ -134,6 +301,19 @@ static void print_usage(char *m_name) {
             "  --list-vidpid -l Display supported VID/PID pairs \n"
             "  --version -V     Print version information \n"
             "\n"
+            "ak820pro options (github.com/jdlien/ak820-pro):\n"
+            "  --location -L    Open only the device at this USB location: a macOS\n"
+            "                   locationID (0x03133200) or BUS-PORT.PORT (3-1.3.3.2)\n"
+            "  --sha256 -s      The image's SHA-256: the file is read once into memory,\n"
+            "                   checked against it and --length before the device is\n"
+            "                   opened, never padded, and flashed from memory\n"
+            "  --length -n      The image's length in bytes (with --sha256)\n"
+            "  --reboot-only -R Return the device at --location to user mode; nothing\n"
+            "                   is erased\n"
+            "  --evidence -e    A directory for writer.json (before the device is\n"
+            "                   opened) and writer-result.json (at the end)\n"
+            "  Exit: 0 done, 1 failed after the device was opened, 2 refused before it.\n"
+            "\n"
             "Examples: \n"
             ". Flash jumploader to device w/ vid/pid 0x0c45/0x7040 \n"
             "   sonixflasher --vidpid 0c45/7040 --file fw.bin -j\n"
@@ -157,9 +337,16 @@ void cleanup(hid_device *handle) {
     }
 }
 
-void error(hid_device *handle) {
+// The end of a run: the device closed, then the result written, then the
+// exit, so a result file means this process is done with the device.
+void finish(hid_device *handle, int code) {
     cleanup(handle);
-    exit(1);
+    write_result(code);
+    exit(code);
+}
+
+void error(hid_device *handle) {
+    finish(handle, 1);
 }
 
 void clear_buffer(unsigned char *data, size_t length) {
@@ -716,6 +903,59 @@ bool flash(hid_device *dev, long offset, const char *file_name, long fw_size, bo
     return false;
 }
 
+// flash() from an image already in memory and checked (--sha256): no file
+// is read, padded or truncated here, and the board's checksum must match.
+bool flash_buffer(hid_device *dev, const unsigned char *image, long fw_size) {
+    unsigned char buf[REPORT_SIZE];
+    uint32_t      resp = 0;
+
+    // 05) Enable program (offset 0)
+    printf("\n");
+    printf("Enabling Program mode...\n");
+    ev_note("program", NULL);
+    clear_buffer(buf, REPORT_SIZE);
+    buf[0] = CMD_ENABLE_PROGRAM;
+    write_buffer_16(buf + 1, CMD_BASE);
+    write_buffer_32(buf + 4, 0);
+    write_buffer_32(buf + 8, (uint32_t)(fw_size / REPORT_SIZE));
+    if (!hid_set_feature(dev, buf, REPORT_SIZE)) return false;
+    if (!hid_get_feature(dev, buf, REPORT_SIZE, CMD_ENABLE_PROGRAM)) return false;
+
+    // 06) Flash
+    printf("Flashing device, please wait...\n");
+    uint16_t checksum   = 0;
+    uint32_t last_chunk = 0;
+    for (long off = 0; off < fw_size; off += REPORT_SIZE) {
+        memcpy(buf, image + off, REPORT_SIZE);
+        checksum += checksum16(buf, REPORT_SIZE);
+        memcpy(&last_chunk, buf + REPORT_SIZE - sizeof(uint32_t), sizeof(uint32_t));
+        if (!hid_set_feature(dev, buf, REPORT_SIZE)) return false;
+    }
+    ev_programmed = true;
+    printf("Flashed File Checksum: 0x%04x\n", checksum);
+
+    // 07) Verify flash complete
+    printf("\n");
+    printf("Verifying flash completion...\n");
+    ev_note("verify", NULL);
+    clear_buffer(buf, REPORT_SIZE);
+    if (!hid_get_feature(dev, buf, REPORT_SIZE, CMD_ENABLE_PROGRAM)) return false;
+    if (!read_response_32(buf, LAST_CHUNK_OFFSET, last_chunk, &resp)) {
+        fprintf(stderr, "ERROR: Failed to verify flash completion: response is 0x%08x, expected 0x%08x.\n", resp, last_chunk);
+        return false;
+    }
+    printf("Flash completion verified. \n");
+    uint16_t resp_16 = (uint16_t)resp;
+    if (read_response_16(buf, 8, checksum, &resp_16)) {
+        printf("Flash Verification Checksum: OK!\n");
+        ev_checksum = "ok";
+        return true;
+    }
+    fprintf(stderr, "ERROR:Flash Verification Checksum: FAILED! response is 0x%04x, expected 0x%04x.\n", resp_16, checksum);
+    ev_checksum = "failed";
+    return false;
+}
+
 int str2buf(void *buffer, char *delim_str, char *string, int buflen, int bufelem_size) {
     char *s;
     int   pos = 0;
@@ -884,9 +1124,17 @@ char *get_full_path(const char *file_name) {
     return full_path;
 }
 
+// Refused before the device was opened: nothing touched.
+static void refuse(const char *why) {
+    fprintf(stderr, "ERROR: %s\n", why);
+    ev_note("refused", why);
+    write_result(EXIT_REFUSED);
+    exit(EXIT_REFUSED);
+}
+
 int main(int argc, char *argv[]) {
     int         opt, opt_index;
-    hid_device *handle;
+    hid_device *handle = NULL;
 
     uint16_t vid              = 0;
     uint16_t pid              = 0;
@@ -897,6 +1145,13 @@ int main(int argc, char *argv[]) {
     bool     reboot_requested = false;
     debug                     = false;
     bool no_offset_check      = false;
+
+    // ak820pro
+    const char *location     = NULL;
+    const char *expect_sha   = NULL;
+    long        expect_len   = 0;
+    bool        reboot_only  = false;
+    bool        offset_given = false;
 
     if (argc < 2) {
         print_usage(PROJECT_NAME);
@@ -913,10 +1168,15 @@ int main(int argc, char *argv[]) {
                                  {"debug", no_argument, NULL, 'd'},
                                  {"nooffset", no_argument, NULL, 'k'},
                                  {"list-vidpid", no_argument, NULL, 'l'},
+                                 {"location", required_argument, NULL, 'L'},
+                                 {"sha256", required_argument, NULL, 's'},
+                                 {"length", required_argument, NULL, 'n'},
+                                 {"reboot-only", no_argument, NULL, 'R'},
+                                 {"evidence", required_argument, NULL, 'e'},
                                  {NULL, 0, 0, 0}};
     // clang-format on
 
-    while ((opt = getopt_long(argc, argv, "hlVv:o:r:f:jdk", longoptions, &opt_index)) != -1) {
+    while ((opt = getopt_long(argc, argv, "hlVv:o:r:f:jdkL:s:n:Re:", longoptions, &opt_index)) != -1) {
         switch (opt) {
             case 'h': // Show help
                 print_usage(PROJECT_NAME);
@@ -946,13 +1206,16 @@ int main(int argc, char *argv[]) {
                 break;
             case 'f': // file name
                 file_name = get_full_path(optarg);
+                ev_file   = optarg;
                 break;
             case 'o': // offset
+                errno  = 0;
                 offset = strtol(optarg, &endptr, 0);
                 if (errno == ERANGE || *endptr != '\0') {
                     fprintf(stderr, "ERROR: invalid offset value -'%s'.\n", optarg);
                     exit(1);
                 }
+                offset_given = true;
                 break;
             case 'r': // reboot
                 reboot_opt       = optarg;
@@ -966,6 +1229,28 @@ int main(int argc, char *argv[]) {
                 break;
             case 'k': // skip offset check
                 no_offset_check = true;
+                break;
+            case 'L':
+                location    = optarg;
+                ev_location = optarg;
+                break;
+            case 's':
+                expect_sha = optarg;
+                break;
+            case 'n':
+                errno      = 0;
+                expect_len = strtol(optarg, &endptr, 0);
+                if (errno == ERANGE || *endptr != '\0' || expect_len <= 0) {
+                    fprintf(stderr, "ERROR: invalid length -'%s'.\n", optarg);
+                    exit(EXIT_REFUSED);
+                }
+                break;
+            case 'R':
+                reboot_only = true;
+                ev_mode     = "reboot-only";
+                break;
+            case 'e':
+                evidence_dir = optarg;
                 break;
             case '?':
             default:
@@ -989,31 +1274,105 @@ int main(int argc, char *argv[]) {
         if (opt == 'h' || opt == 'V') exit(1);
     }
 
-    if (file_name == NULL) {
+    // ak820pro: checked before anything is opened. The image is read once,
+    // here, and every byte flashed comes from this buffer.
+    bool           checked   = expect_sha != NULL;
+    unsigned char *image     = NULL;
+    uint8_t        loc_bus   = 0, loc_ports[8];
+    int            loc_nport = 0;
+    if (evidence_dir) {
+        // Started by an agent, detached: nothing but SIGKILL stops a flash
+        // once it's begun, and the log is written line by line.
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        signal(SIGHUP, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+        signal(SIGTERM, SIG_IGN);
+#ifdef SIGPIPE
+        signal(SIGPIPE, SIG_IGN);
+#endif
+        own_start_time(&ev_start_sec, &ev_start_usec);
+    }
+    if (evidence_dir && !checked && !reboot_only) refuse("--evidence needs --sha256 or --reboot-only");
+    if (checked || reboot_only) {
+        if (checked && reboot_only) refuse("--sha256 and --reboot-only can't be combined");
+        if (vid == 0 || pid == 0) refuse("--vidpid is required");
+        if (!location) refuse("--location is required with --sha256 and --reboot-only");
+        if (!parse_location(location, &loc_bus, loc_ports, &loc_nport)) refuse("invalid --location");
+#ifndef USE_LIBUSB
+        refuse("--location needs the libusb build (USE_LIBUSB=1)");
+#endif
+    }
+    if (reboot_only && (file_name || ev_file[0] || offset_given || flash_jumploader || reboot_requested)) {
+        refuse("--reboot-only takes no file, offset, jumploader or OEM reboot");
+    }
+    if (checked) {
+        if (!file_name) refuse("the firmware file can't be read (does it exist?)");
+        if (expect_len <= 0) refuse("--length is required with --sha256");
+        if (flash_jumploader || offset_given || reboot_requested || no_offset_check) {
+            refuse("--sha256 flashes a whole image at offset 0: no jumploader, offset or OEM reboot");
+        }
+        if (strlen(expect_sha) != 64) refuse("--sha256 takes 64 hex digits");
+        if (expect_len < MIN_FIRMWARE || expect_len > USER_ROM_SIZE_KB(USER_ROM_SIZE_SN32F290) || expect_len % REPORT_SIZE != 0) {
+            refuse("--length isn't an image this tool can flash unpadded (0x100 to 256 KiB, a multiple of 64)");
+        }
+        FILE *fp = fopen(file_name, "rb");
+        if (!fp) refuse("the firmware file can't be opened");
+        image = malloc((size_t)expect_len + 1);
+        if (!image) refuse("out of memory");
+        size_t got = fread(image, 1, (size_t)expect_len + 1, fp);
+        fclose(fp);
+        if ((long)got != expect_len) {
+            snprintf(ev_detail, sizeof(ev_detail), "the file is %s %ld bytes", (long)got > expect_len ? "over" : "only", (long)got);
+            refuse((long)got > expect_len ? "the file is longer than --length" : "the file is shorter than --length");
+        }
+        sha256_hex(image, (size_t)expect_len, ev_sha);
+        ev_length = expect_len;
+        bool same = true;
+        for (int i = 0; i < 64; i++) {
+            char c = expect_sha[i];
+            if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+            if (c != ev_sha[i]) same = false;
+        }
+        if (!same) refuse("the file's SHA-256 isn't --sha256: nothing opened, nothing erased");
+        printf("Image checked: %ld bytes, SHA-256 %s.\n", expect_len, ev_sha);
+    } else if (!reboot_only && file_name == NULL) {
         fprintf(stderr, "ERROR: filename cannot be null.\n");
         exit(1);
     }
+    if (evidence_dir && !write_writer()) refuse("can't write writer.json in the --evidence directory");
 
-    printf("Firmware to flash: %s with offset 0x%04lx, device: 0x%04x/0x%04x.\n", file_name, offset, vid, pid);
+    if (reboot_only) {
+        printf("Returning the device 0x%04x/0x%04x at %s to user mode; nothing is erased.\n", vid, pid, location);
+    } else {
+        printf("Firmware to flash: %s with offset 0x%04lx, device: 0x%04x/0x%04x.\n", file_name, offset, vid, pid);
+    }
 
     // Try to open the device
+    ev_note("open", NULL);
     if (hid_init() < 0) {
         fprintf(stderr, "ERROR: Could not initialize HID.\n");
-        exit(1);
+        finish(NULL, 1);
     }
     printf("\n");
     printf("\n");
     printf("Opening device...\n");
-    handle = hid_open(vid, pid, NULL);
+    int elsewhere = 0;
+#ifdef USE_LIBUSB
+#define OPEN_DEVICE() (location ? hid_open_location(vid, pid, loc_bus, loc_ports, loc_nport, &elsewhere) : hid_open(vid, pid, NULL))
+#else
+#define OPEN_DEVICE() hid_open(vid, pid, NULL)
+#endif
+    handle = OPEN_DEVICE();
 
     uint8_t attempt_no = 1;
     while (handle == NULL && attempt_no <= MAX_ATTEMPTS) // Try {MAX ATTEMPTS} to connect to device.
     {
         printf("Device failed to open, re-trying in 3 seconds. Attempt %d of %d...\n", attempt_no, MAX_ATTEMPTS);
         sleep(3);
-        handle = hid_open(vid, pid, NULL);
+        handle = OPEN_DEVICE();
         attempt_no++;
     }
+    if (location && elsewhere) printf("Note: %d other 0x%04x/0x%04x device(s) at other locations, not opened.\n", elsewhere, vid, pid);
 
     if (handle) {
         printf("\n");
@@ -1026,6 +1385,7 @@ int main(int argc, char *argv[]) {
             printf("Warning: Flashing a non-sonix bootloader device, you are now on your own.\n");
             sleep(3);
         }
+        ev_note("init", NULL);
         attempt_no = 1;
         bool ok    = protocol_init(handle, reboot_requested, reboot_opt);
         while (!ok && attempt_no <= MAX_ATTEMPTS) {
@@ -1035,19 +1395,52 @@ int main(int argc, char *argv[]) {
             attempt_no++;
         }
         if (!ok) error(handle);
+        if (reboot_only) {
+            ev_note("reboot", NULL);
+            if (!protocol_reboot_user(handle)) error(handle);
+            ev_rebooted = true;
+            ev_note("done", NULL);
+            printf("Device returned to user mode.\n");
+            finish(handle, 0);
+        }
         sleep(1);
         if (chip != SN240B && chip != SN260) ok = protocol_code_option_check(handle);
         if (!ok) error(handle);
         sleep(1);
+        if (checked && !sanity_check_firmware(expect_len, 0)) {
+            snprintf(ev_detail, sizeof(ev_detail), "the image doesn't fit this chip's %ld bytes", MAX_FIRMWARE);
+            error(handle);
+        }
         if (cs_level != 0) {
             printf("Resetting Code Security from CS%d to CS%d...\n", cs_level, 0);
+            ev_erase_started = true;
+            ev_note("code-security", NULL);
             ok = protocol_code_option_set(handle, code_option, CS0);
         }
         if (!ok) error(handle);
         sleep(1);
-        if (chip != SN240B && chip != SN260) ok = erase_flash(handle, 0, USER_ROM_PAGES, BLANK_CHECKSUM);
+        if (chip != SN240B && chip != SN260) {
+            ev_erase_started = true;
+            ev_note("erase", NULL);
+            ok = erase_flash(handle, 0, USER_ROM_PAGES, BLANK_CHECKSUM);
+        }
         if (!ok) error(handle);
         sleep(1);
+
+        if (checked) {
+            if (flash_buffer(handle, image, expect_len)) {
+                printf("Device succesfully flashed!\n");
+                sleep(2);
+                ev_note("reboot", NULL);
+                ev_rebooted = protocol_reboot_user(handle);
+                ev_note("done", NULL);
+                free(image);
+                finish(handle, 0);
+            }
+            fprintf(stderr, "ERROR: Could not flash the device. Try again.\n");
+            free(image);
+            error(handle);
+        }
 
         long prepared_file_size = prepare_file_to_flash(file_name, flash_jumploader);
         if (prepared_file_size < 0) {
@@ -1067,6 +1460,7 @@ int main(int argc, char *argv[]) {
     } else {
         fprintf(stderr, "ERROR: Could not open the device (Is the device connected?).\n");
         free(file_name);
+        ev_note("open", "no device at the location");
         error(handle);
     }
     free(file_name);

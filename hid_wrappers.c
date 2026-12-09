@@ -1,4 +1,5 @@
 #include "hid_wrappers.h"
+#include <string.h>
 
 static libusb_context *g_usb_ctx = NULL;
 
@@ -89,4 +90,40 @@ int hid_get_feature_report(hid_device *dev, unsigned char *data, size_t length) 
         return res + 1;
     }
     return -1;
+}
+
+// Open the one device with this VID and PID at this bus and port path, and
+// nothing else: the device list is read (libusb reads it from the system's
+// registry), and only the matching device is opened. *elsewhere counts the
+// devices with this VID and PID at other locations.
+hid_device* hid_open_location(uint16_t vendor_id, uint16_t product_id, uint8_t bus, const uint8_t *ports, int nports, int *elsewhere) {
+    *elsewhere = 0;
+    if (!g_usb_ctx) {
+        if (hid_init() != 0) return NULL;
+    }
+    libusb_device **list;
+    ssize_t n = libusb_get_device_list(g_usb_ctx, &list);
+    if (n < 0) return NULL;
+    libusb_device *found = NULL;
+    for (ssize_t i = 0; i < n; i++) {
+        struct libusb_device_descriptor d;
+        if (libusb_get_device_descriptor(list[i], &d) != 0) continue;
+        if (d.idVendor != vendor_id || d.idProduct != product_id) continue;
+        uint8_t p[8];
+        int     k = libusb_get_port_numbers(list[i], p, sizeof(p));
+        if (libusb_get_bus_number(list[i]) == bus && k == nports && memcmp(p, ports, (size_t)k) == 0) {
+            found = list[i];
+        } else {
+            (*elsewhere)++;
+        }
+    }
+    libusb_device_handle *handle = NULL;
+    if (found && libusb_open(found, &handle) == 0) {
+        if (libusb_claim_interface(handle, 0) < 0) {
+            libusb_close(handle);
+            handle = NULL;
+        }
+    }
+    libusb_free_device_list(list, 1);
+    return handle;
 }

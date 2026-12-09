@@ -87,3 +87,31 @@ to expose the ISP mode
 ## License
 
 This project is licensed under the GNU License - see the LICENSE.md file for details
+
+## The ak820pro branch (jdlien/SonixFlasherC)
+
+This branch is the flasher [AK820 Agent](https://github.com/jdlien/ak820-pro)
+bundles to update the AJAZZ AK820 Pro's firmware from the app. It adds five
+options; without them the tool behaves as upstream's.
+
+- `--location LOC` opens only the device with the given VID and PID at that USB
+  location: a macOS `locationID` (`0x03133200`) or `BUS-PORT.PORT` (`3-1.3.3.2`).
+  Other devices with the same VID and PID aren't opened. Needs the libusb build.
+- `--sha256 HEX --length N` reads the file once into memory and checks its
+  length (0x100 to 256 KiB, a multiple of 64, never padded) and SHA-256 before
+  the device is opened. Every byte flashed comes from that buffer, so a file
+  replaced or truncated later can't be flashed. Offset 0 only.
+- `--reboot-only` returns the device at `--location` to user mode. Nothing is
+  erased.
+- `--evidence DIR` writes `writer.json` (its PID, start time, the image's
+  digest) before it opens the device, and `writer-result.json` (its exit
+  status, the last stage reached, whether the erase started, the checksum
+  result) after it closes the device, each by write-then-rename. With
+  `--evidence`, SIGHUP, SIGINT and SIGTERM are ignored: once started, a flash
+  runs to its end.
+- Exit status: 0 done, 1 failed after the device was opened, 2 refused before.
+
+```
+sonixflasher --vidpid 0c45/7140 --location 0x03133200 \
+  --file fw.bin --length 262144 --sha256 <64 hex digits> --evidence DIR
+```
