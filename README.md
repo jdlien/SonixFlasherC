@@ -113,8 +113,9 @@ options; without them the tool behaves as upstream's.
   the registry entry of the device the agent authorized, checked just before
   and just after the open.
 - `--not-after NS` (macOS, required with `--sha256`): on `CLOCK_MONOTONIC`,
-  which counts sleep, the last moment a command that changes the board may be
-  sent; checked at each such send.
+  which counts sleep, the last moment the code security's reset or the erase
+  may be sent, checked at each of those sends; once the erase has begun, the
+  programming goes on to its end. `--debug` is refused with `--sha256`.
 - The result names why a failed step failed (`cause`: `board`, `unrelated`,
   `transport`), and the evidence its launcher and parent, for the record.
 - Tests only: `--test-writer SECONDS` (evidence, nothing opened) and

@@ -100,7 +100,7 @@
 #define RETRY_DELAY_MS 100
 
 #define PROJECT_NAME "sonixflasher"
-#define PROJECT_VER "2.0.8-ak820pro.9"
+#define PROJECT_VER "2.0.8-ak820pro.10"
 
 uint16_t           BLANK_CHECKSUM   = 0x0000;
 uint16_t           CS0              = CS0_0;
@@ -1457,6 +1457,9 @@ int main(int argc, char *argv[]) {
     if (expect_len && !checked) refuse("--length needs --sha256");
     if (ev_test_flip >= 0 && !checked) refuse("--test-flip-byte needs --sha256");
     if (not_after_ns && !checked) refuse("--not-after needs --sha256");
+    // --debug prints each payload between the window's check and its send:
+    // never with a checked flash.
+    if (debug && checked) refuse("--debug can't be combined with --sha256");
 #if defined(__APPLE__) && defined(USE_LIBUSB)
     // The checked mode's erase waits on the admitted power's window.
     if (checked && !not_after_ns) refuse("--not-after is required with --sha256");
